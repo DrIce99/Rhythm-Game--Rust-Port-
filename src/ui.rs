@@ -1,0 +1,764 @@
+//! Schermate fuori dalla partita: scelta brano, risultati, impostazioni, calibrazione.
+
+use crate::audio::{Audio, GameClock, Sfx};
+use crate::chart::{Diff, SongMap};
+use crate::decode::{self, Track};
+use crate::game::{diff_color, thousands, Judge, Stats, C_BLUE, C_GOLD, C_MAGENTA, C_RED};
+use crate::gfx::*;
+use crate::input::{key_index, Input, KEYS};
+use crate::store::{Library, MapState, Scores, Settings, Song};
+use macroquad::prelude::*;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+pub struct Click {
+    pub pos: Vec2,
+    pub down: bool,
+    pub held: bool,
+}
+
+pub fn click(g: &Gfx) -> Click {
+    Click { pos: g.mouse(), down: is_mouse_button_pressed(MouseButton::Left), held: is_mouse_button_down(MouseButton::Left) }
+}
+
+pub fn button(g: &Gfx, c: &Click, r: Rect, label: &str, col: Color, size: f32) -> bool {
+    let on = r.contains(c.pos);
+    round_rect(r, 12.0, al(col, if on { 0.85 } else { 0.30 }));
+    g.text(label, r.x + r.w / 2.0, r.y + r.h / 2.0 + size * 0.33, size, 0.5, WHITE, false);
+    on && c.down
+}
+
+pub fn backdrop(g: &Gfx, time: f32, pulse: f32, hue: Color) {
+    let (w, h) = (g.vw, g.vh);
+    let (a, b) = (rgb(13, 7, 32), rgb(5, 3, 12));
+    quad([vec2(0.0, 0.0), vec2(w, 0.0), vec2(w, h), vec2(0.0, h)], [a, a, b, b]);
+    g.additive(|| {
+        g.glow_at(w * 0.5, 60.0, 620.0 + 80.0 * pulse, al(hue, 0.16 + 0.16 * pulse));
+        g.glow_at(w * (0.15 + 0.05 * (time * 0.3).sin()), h * 0.85, 520.0, al(C_BLUE, 0.10));
+        g.glow_at(w * (0.88 + 0.04 * (time * 0.23).cos()), h * 0.7, 480.0, al(C_RED, 0.08));
+        for i in 0..16 {
+            // linee di fuga verso l'alto, come la pista
+            let x = (i as f32 / 15.0 - 0.5) * w * 2.6;
+            draw_line(w / 2.0 + x * 0.12, 150.0, w / 2.0 + x, h, 1.5, al(hue, 0.05 + 0.05 * pulse));
+        }
+    });
+}
+
+/// Caricamento dei brani in secondo piano, con l'ultimo tenuto in memoria.
+pub struct Loader {
+    tx: Sender<(PathBuf, Result<Track, String>)>,
+    rx: Receiver<(PathBuf, Result<Track, String>)>,
+    pub ready: Option<(PathBuf, Arc<Track>)>,
+    pending: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+impl Loader {
+    pub fn new() -> Loader {
+        let (tx, rx) = channel();
+        Loader { tx, rx, ready: None, pending: None, error: None }
+    }
+    pub fn request(&mut self, p: &PathBuf) {
+        if self.ready.as_ref().map(|r| &r.0 == p).unwrap_or(false) || self.pending.as_ref() == Some(p) {
+            return;
+        }
+        self.pending = Some(p.clone());
+        self.error = None;
+        let (tx, p) = (self.tx.clone(), p.clone());
+        std::thread::spawn(move || {
+            let r = decode::load(&p);
+            tx.send((p, r)).ok();
+        });
+    }
+    pub fn get(&mut self, p: &PathBuf) -> Option<Arc<Track>> {
+        while let Ok((q, r)) = self.rx.try_recv() {
+            if self.pending.as_ref() == Some(&q) {
+                self.pending = None;
+                match r {
+                    Ok(t) => self.ready = Some((q, Arc::new(t))),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+        self.ready.as_ref().filter(|r| &r.0 == p).map(|r| r.1.clone())
+    }
+}
+
+pub enum Go {
+    Stay,
+    Play { song: Song, map: Arc<SongMap>, diff: Diff, auto: bool },
+    Settings,
+}
+
+pub struct Select {
+    pub sel: usize,
+    pub diff: usize,
+    pub auto: bool,
+    scroll: f32,
+    preview: Option<String>,
+    preview_t: f32,
+    time: f32,
+    rescan: f32,
+    toast: Option<(String, f32)>,
+    clock: GameClock,
+    drag: Option<(f32, f32, bool)>,
+}
+
+impl Select {
+    pub fn new() -> Select {
+        Select {
+            sel: 0,
+            diff: 1,
+            auto: false,
+            scroll: 0.0,
+            preview: None,
+            preview_t: 0.0,
+            time: 0.0,
+            rescan: 0.0,
+            toast: None,
+            clock: GameClock::new(0.0),
+            drag: None,
+        }
+    }
+    /// Da chiamare rientrando nella schermata: l'anteprima riparte.
+    pub fn enter(&mut self) {
+        self.preview = None;
+        self.preview_t = 0.0;
+        show_mouse(true);
+    }
+    pub fn say(&mut self, s: String) {
+        self.toast = Some((s, 4.0));
+    }
+
+    pub fn frame(&mut self, g: &Gfx, lib: &mut Library, scores: &Scores, audio: &mut Audio, loader: &mut Loader) -> (Go, Post) {
+        let dt = get_frame_time().min(0.1);
+        self.time += dt;
+        let c = click(g);
+        let mut go = Go::Stay;
+
+        match lib.update() {
+            Some(Ok(name)) => {
+                if let Some(i) = lib.songs.iter().position(|s| s.name == name) {
+                    self.sel = i;
+                }
+                self.say("Brano aggiunto: sto creando i livelli".into());
+            }
+            Some(Err(e)) => self.say(e),
+            None => {}
+        }
+        self.rescan += dt;
+        if self.rescan > 2.5 {
+            self.rescan = 0.0;
+            let cur = lib.songs.get(self.sel).map(|s| s.name.clone());
+            lib.scan();
+            if let Some(i) = cur.and_then(|n| lib.songs.iter().position(|s| s.name == n)) {
+                self.sel = i;
+            }
+        }
+        let n = lib.songs.len();
+        self.sel = self.sel.min(n.saturating_sub(1));
+
+        let old = self.sel;
+        if n > 0 {
+            if is_key_pressed(KeyCode::Down) {
+                self.sel = (self.sel + 1) % n;
+            }
+            if is_key_pressed(KeyCode::Up) {
+                self.sel = (self.sel + n - 1) % n;
+            }
+        }
+        if is_key_pressed(KeyCode::Right) {
+            self.diff = (self.diff + 1).min(4);
+            audio.sfx(Sfx::Move, 0.7, 0.2);
+        }
+        if is_key_pressed(KeyCode::Left) {
+            self.diff = self.diff.saturating_sub(1);
+            audio.sfx(Sfx::Move, 0.7, -0.2);
+        }
+        if is_key_pressed(KeyCode::A) {
+            self.auto = !self.auto;
+        }
+        if is_key_pressed(KeyCode::F5) && n > 0 {
+            lib.regenerate(self.sel);
+        }
+        let mut start = is_key_pressed(KeyCode::Enter);
+
+        // ── anteprima ──
+        let cur = lib.songs.get(self.sel).cloned();
+        let map = cur.as_ref().and_then(|s| if let MapState::Ready(m) = &s.state { Some(m.clone()) } else { None });
+        self.preview_t += dt;
+        if let Some(s) = &cur {
+            if self.preview.as_ref() != Some(&s.name) {
+                if self.preview_t > 0.28 {
+                    loader.request(&s.audio);
+                    if let (Some(t), Some(m)) = (loader.get(&s.audio), &map) {
+                        audio.play(&t, m.preview, 0.7);
+                        self.clock.reset(m.preview);
+                        self.preview = Some(s.name.clone());
+                    }
+                }
+            } else if audio.ended() {
+                self.preview = None;
+            }
+        }
+        let t = self.clock.update(audio);
+        let mut pulse = 0.0;
+        if let (Some(m), true) = (&map, self.preview.is_some()) {
+            let i = m.beats.partition_point(|x| *x <= t);
+            if i > 0 {
+                let e = m.energy.get(i - 1).copied().unwrap_or(0.0);
+                pulse = (-(t - m.beats[i - 1]).max(0.0) as f32 * 7.0).exp() * (0.3 + 0.7 * e);
+            }
+        }
+
+        backdrop(g, self.time, pulse, mix(C_MAGENTA, diff_color(Diff::ALL[self.diff]), 0.5));
+        let cx = g.vw / 2.0;
+        let half = (g.vw / 2.0 - 30.0).min(520.0);
+        let (l, r) = (cx - half, cx + half);
+        g.text_k("RHYTHM BLAST", cx, 96.0, 62.0, 1.0 + 0.025 * pulse, 0.5, WHITE, true);
+
+        // ── elenco brani ──
+        let (top, bottom) = (205.0, g.vh - 372.0);
+        let rowh = 78.0;
+        if c.pos.y > top && c.pos.y < bottom {
+            let wheel = mouse_wheel().1;
+            if wheel != 0.0 {
+                self.scroll -= wheel.signum() * rowh * 1.5;
+            }
+            if c.down {
+                self.drag = Some((c.pos.y, self.scroll, false));
+            }
+        }
+        let mut tapped = false;
+        if let Some((y0, s0, moved)) = &mut self.drag {
+            if (c.pos.y - *y0).abs() > 8.0 {
+                *moved = true;
+            }
+            if *moved {
+                self.scroll = *s0 - (c.pos.y - *y0);
+            }
+            if !c.held {
+                tapped = !*moved;
+                self.drag = None;
+            }
+        }
+        if self.sel != old {
+            audio.sfx(Sfx::Move, 0.8, 0.0);
+        }
+        let view = bottom - top;
+        if self.sel != old {
+            let y = self.sel as f32 * rowh;
+            self.scroll = self.scroll.clamp(y + rowh * 2.0 - view, (y - rowh).max(0.0));
+        }
+        self.scroll = self.scroll.clamp(0.0, (n as f32 * rowh - view).max(0.0));
+        for (i, s) in lib.songs.iter().enumerate() {
+            let y = top + i as f32 * rowh - self.scroll;
+            if y + rowh < top || y > bottom {
+                continue;
+            }
+            let on = i == self.sel;
+            let rc = Rect::new(l + if on { 0.0 } else { 14.0 }, y + 4.0, half * 2.0 - if on { 0.0 } else { 28.0 }, rowh - 8.0);
+            let over = rc.contains(c.pos) && c.pos.y > top && c.pos.y < bottom;
+            round_rect(rc, 12.0, if on { al(mix(C_MAGENTA, C_BLUE, 0.25), 0.50 + 0.12 * pulse) } else { al(rgb(120, 110, 190), if over { 0.26 } else { 0.13 }) });
+            if over && tapped {
+                if on {
+                    start = true;
+                } else {
+                    self.sel = i;
+                    audio.sfx(Sfx::Move, 0.8, 0.0);
+                }
+            }
+            let (artist, title) = split_name(&s.name);
+            g.text(&g.fit(&title, 25.0, rc.w - 190.0), rc.x + 20.0, rc.y + 32.0, 25.0, 0.0, WHITE, false);
+            g.text(&g.fit(&artist, 17.0, rc.w - 190.0), rc.x + 20.0, rc.y + 56.0, 17.0, 0.0, al(WHITE, 0.55), false);
+            let rx = rc.x + rc.w - 18.0;
+            match &s.state {
+                MapState::Ready(m) => {
+                    for (k, d) in Diff::ALL.iter().enumerate() {
+                        let x = rx - 92.0 + k as f32 * 22.0;
+                        let best = scores.best(&s.name, *d);
+                        draw_circle(x, rc.y + 24.0, 7.0, al(diff_color(*d), if best.is_some() { 1.0 } else { 0.22 }));
+                    }
+                    g.text(&format!("{:.0} BPM  {}:{:02}", m.bpm, m.duration as u32 / 60, m.duration as u32 % 60), rx, rc.y + 56.0, 16.0, 1.0, al(WHITE, 0.5), false);
+                }
+                MapState::Queued => g.text("in coda", rx, rc.y + 42.0, 17.0, 1.0, al(WHITE, 0.5), false),
+                MapState::Working(p) => {
+                    g.text(&format!("analisi {:.0}%", p * 100.0), rx, rc.y + 32.0, 17.0, 1.0, C_GOLD, false);
+                    draw_rectangle(rx - 130.0, rc.y + 44.0, 130.0, 5.0, al(WHITE, 0.15));
+                    draw_rectangle(rx - 130.0, rc.y + 44.0, 130.0 * p, 5.0, C_GOLD);
+                }
+                MapState::Failed(_) => g.text("errore", rx, rc.y + 42.0, 17.0, 1.0, Judge::Miss.color(), false),
+            }
+        }
+        // sfumature che nascondono i bordi dell'elenco
+        let (a, b) = (rgb(12, 7, 29), rgb(7, 4, 17));
+        quad([vec2(0.0, bottom), vec2(g.vw, bottom), vec2(g.vw, bottom + 26.0), vec2(0.0, bottom + 26.0)], [al(b, 0.0), al(b, 0.0), b, b]);
+        draw_rectangle(0.0, bottom + 26.0, g.vw, g.vh, b);
+        draw_rectangle(0.0, 124.0, g.vw, top - 124.0, a);
+        if button(g, &c, Rect::new(l, 134.0, half - 8.0, 54.0), "+ Aggiungi brani", rgb(220, 50, 130), 24.0) {
+            lib.import_dialog();
+        }
+        if button(g, &c, Rect::new(cx + 8.0, 134.0, half - 8.0, 54.0), "Impostazioni", rgb(70, 110, 230), 24.0) {
+            go = Go::Settings;
+        }
+        if n == 0 {
+            g.text("Nessun brano: aggiungine uno, oppure", cx, 420.0, 26.0, 0.5, al(WHITE, 0.7), false);
+            g.text("copia i file nella cartella audio", cx, 456.0, 26.0, 0.5, al(WHITE, 0.7), false);
+        }
+
+        // ── difficoltà ──
+        let py = bottom + 34.0;
+        if let Some(m) = &map {
+            let gap = 10.0;
+            let cw = (half * 2.0 - gap * 4.0) / 5.0;
+            for (i, ch) in m.charts.iter().enumerate() {
+                let on = i == self.diff;
+                let col = diff_color(ch.diff);
+                let rc = Rect::new(l + i as f32 * (cw + gap), py + if on { 0.0 } else { 10.0 }, cw, if on { 158.0 } else { 138.0 });
+                let over = rc.contains(c.pos);
+                round_rect(rc, 14.0, al(col, if on { 0.50 + 0.15 * pulse } else if over { 0.30 } else { 0.14 }));
+                if over && c.down {
+                    if on {
+                        start = true;
+                    } else {
+                        self.diff = i;
+                        audio.sfx(Sfx::Move, 0.8, (i as f32 - 2.0) * 0.2);
+                    }
+                }
+                let x = rc.x + cw / 2.0;
+                g.text(ch.diff.name(), x, rc.y + 34.0, 23.0, 0.5, WHITE, false);
+                let s = format!("{:.1}", ch.stars);
+                let tw = g.width(&s, 27.0, false);
+                star(x - tw / 2.0 - 6.0, rc.y + 61.0, 11.0, C_GOLD);
+                g.text(&s, x + 10.0, rc.y + 70.0, 27.0, 0.5, C_GOLD, false);
+                g.text(&format!("{} note", ch.notes.len()), x, rc.y + 95.0, 16.0, 0.5, al(WHITE, 0.65), false);
+                match scores.best(&cur.as_ref().unwrap().name, ch.diff) {
+                    Some(b) => g.text(&format!("{}  {:.1}%", b.rank, b.acc), x, rc.y + 122.0, 18.0, 0.5, rank_color(&b.rank), false),
+                    None => g.text(&format!("{} tasti", ch.keys), x, rc.y + 122.0, 16.0, 0.5, al(WHITE, 0.4), false),
+                }
+            }
+            if let Some(b) = scores.best(&cur.as_ref().unwrap().name, Diff::ALL[self.diff]) {
+                g.text(&format!("Record: {}   combo {}", thousands(b.score), b.max_combo), cx, py + 190.0, 20.0, 0.5, al(WHITE, 0.75), false);
+            } else {
+                g.text("Ancora nessun punteggio", cx, py + 190.0, 20.0, 0.5, al(WHITE, 0.35), false);
+            }
+            if button(g, &c, Rect::new(cx - 170.0, py + 208.0, 340.0, 66.0), "GIOCA", diff_color(Diff::ALL[self.diff]), 34.0) {
+                start = true;
+            }
+            let ar = Rect::new(r - 150.0, py + 216.0, 150.0, 50.0);
+            if button(g, &c, ar, if self.auto { "Auto: sì" } else { "Auto: no" }, if self.auto { C_GOLD } else { rgb(120, 110, 190) }, 19.0) {
+                self.auto = !self.auto;
+            }
+            if button(g, &c, Rect::new(l, py + 216.0, 150.0, 50.0), "Rigenera", rgb(120, 110, 190), 19.0) {
+                lib.regenerate(self.sel);
+            }
+            if start {
+                audio.sfx(Sfx::Ok, 1.0, 0.0);
+                audio.stop(0.25);
+                go = Go::Play { song: cur.clone().unwrap(), map: m.clone(), diff: Diff::ALL[self.diff], auto: self.auto };
+            }
+        } else if let Some(s) = &cur {
+            let msg = match &s.state {
+                MapState::Failed(e) => g.fit(e, 22.0, half * 2.0),
+                MapState::Working(_) => "Sto ascoltando il brano e creando le 5 difficoltà...".into(),
+                _ => "In coda per l'analisi...".to_string(),
+            };
+            g.text(&msg, cx, py + 90.0, 22.0, 0.5, al(WHITE, 0.75), false);
+        }
+        g.text("Frecce: brano e difficoltà    INVIO: gioca    A: auto    F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
+        if let Some((s, t)) = &mut self.toast {
+            *t -= dt;
+            let w = g.width(s, 21.0, false) + 50.0;
+            round_rect(Rect::new(cx - w / 2.0, 212.0, w, 46.0), 12.0, al(rgb(30, 22, 60), t.min(1.0) * 0.96));
+            g.text(s, cx, 242.0, 21.0, 0.5, al(WHITE, t.min(1.0)), false);
+            if *t <= 0.0 {
+                self.toast = None;
+            }
+        }
+        (go, Post { bloom: 0.45 + 0.1 * pulse, vignette: 0.4, ..Default::default() })
+    }
+}
+
+pub fn split_name(n: &str) -> (String, String) {
+    match n.split_once(" - ") {
+        Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
+        None => (String::new(), n.to_string()),
+    }
+}
+
+pub fn rank_color(r: &str) -> Color {
+    match r {
+        "SS" | "S" => C_GOLD,
+        "A" => rgb(110, 240, 130),
+        "B" => rgb(90, 180, 255),
+        "C" => rgb(230, 120, 255),
+        _ => rgb(255, 90, 90),
+    }
+}
+
+// ───────────────────────── risultati ─────────────────────────
+
+pub enum ResultGo {
+    Stay,
+    Retry,
+    Menu,
+}
+
+pub struct Results {
+    pub stats: Stats,
+    pub song: String,
+    pub diff: Diff,
+    pub place: Option<usize>,
+    pub windows: (f64, f64, f64),
+    time: f32,
+    applied: bool,
+    boomed: bool,
+}
+
+impl Results {
+    pub fn new(stats: Stats, song: String, diff: Diff, place: Option<usize>) -> Results {
+        Results { stats, song, diff, place, windows: diff.windows(), time: 0.0, applied: false, boomed: false }
+    }
+
+    pub fn frame(&mut self, g: &Gfx, set: &mut Settings, audio: &Audio) -> (ResultGo, Post, bool) {
+        let dt = get_frame_time().min(0.05);
+        self.time += dt;
+        let c = click(g);
+        let s = &self.stats;
+        let rk = s.rank();
+        let rc = rank_color(rk);
+        let mut dirty = false;
+        backdrop(g, self.time, 0.25 + 0.15 * (self.time * 2.0).sin(), rc);
+        let cx = g.vw / 2.0;
+        let (a, t) = split_name(&self.song);
+        g.text(&g.fit(&t, 32.0, g.vw - 60.0), cx, 70.0, 32.0, 0.5, WHITE, false);
+        g.text(&g.fit(&a, 20.0, g.vw - 60.0), cx, 100.0, 20.0, 0.5, al(WHITE, 0.55), false);
+        g.text(self.diff.name(), cx, 134.0, 24.0, 0.5, diff_color(self.diff), false);
+
+        let k = (self.time / 0.75).min(1.0);
+        let e = 1.0 - (1.0 - k).powi(3);
+        g.text(&thousands((s.score as f32 * e) as u32), cx, 250.0, 78.0, 0.5, WHITE, true);
+        let show = ((self.time - 0.75) / 0.14).clamp(0.0, 1.0);
+        if show > 0.0 {
+            if !self.boomed {
+                self.boomed = true;
+                audio.sfx(Sfx::Impact, if s.acc >= 90.0 { 0.9 } else { 0.5 }, 0.0);
+                if s.acc >= 95.0 {
+                    audio.sfx(Sfx::Shimmer, 1.0, 0.0);
+                }
+            }
+            g.additive(|| g.glow_at(cx, 420.0, 300.0, al(rc, 0.45 * show)));
+            g.text_k(rk, cx, 490.0, 210.0, lerp(3.0, 1.0, show), 0.5, al(rc, show), true);
+        }
+        let mut y = 560.0;
+        let mut sub = format!("{:.2}%   combo max {}", s.acc, s.max_combo);
+        if s.full_combo {
+            sub += "   FULL COMBO";
+        }
+        g.text(&sub, cx, y, 30.0, 0.5, WHITE, false);
+        y += 34.0;
+        if s.drops_total > 0 {
+            g.text(&format!("Drop presi in pieno: {} su {}", s.drops_hit, s.drops_total), cx, y, 21.0, 0.5, C_GOLD, false);
+        }
+        y += 30.0;
+        for (i, j) in [Judge::Perfect, Judge::Good, Judge::Ok, Judge::Miss].iter().enumerate() {
+            let x = cx + (i as f32 - 1.5) * 170.0;
+            round_rect(Rect::new(x - 78.0, y, 156.0, 84.0), 12.0, al(j.color(), 0.13));
+            g.text(&s.counts[i].to_string(), x, y + 42.0, 34.0, 0.5, WHITE, false);
+            g.text(j.label(), x, y + 70.0, 17.0, 0.5, j.color(), false);
+        }
+        y += 118.0;
+
+        // distribuzione dei colpi: dice subito se si tende ad anticipare o ritardare
+        if !s.offsets.is_empty() && !s.auto {
+            let (bw, bh) = (620.0f32, 110.0);
+            let x0 = cx - bw / 2.0;
+            round_rect(Rect::new(x0 - 12.0, y - 8.0, bw + 24.0, bh + 46.0), 12.0, al(WHITE, 0.05));
+            let nb = 41;
+            let mut hist = vec![0u32; nb];
+            let w = self.windows.2 as f32;
+            for o in &s.offsets {
+                let i = ((o / w * 0.5 + 0.5) * nb as f32).clamp(0.0, nb as f32 - 1.0) as usize;
+                hist[i] += 1;
+            }
+            let mx = *hist.iter().max().unwrap() as f32;
+            for (i, h) in hist.iter().enumerate() {
+                let off = ((i as f32 + 0.5) / nb as f32 * 2.0 - 1.0).abs() * w;
+                let j = if off <= self.windows.0 as f32 { Judge::Perfect } else if off <= self.windows.1 as f32 { Judge::Good } else { Judge::Ok };
+                let hh = *h as f32 / mx * bh * e;
+                draw_rectangle(x0 + i as f32 * bw / nb as f32 + 1.0, y + bh - hh, bw / nb as f32 - 2.0, hh, al(j.color(), 0.85));
+            }
+            draw_rectangle(cx - 1.0, y, 2.0, bh + 6.0, al(WHITE, 0.7));
+            let mut v = s.offsets.clone();
+            v.sort_by(|a, b| a.total_cmp(b));
+            let med = v[v.len() / 2];
+            let ms = (med * 1000.0).round() as i32;
+            let txt = match ms {
+                -4..=4 => "In media sei perfettamente a tempo".to_string(),
+                m if m < 0 => format!("In media suoni {} ms in anticipo", -m),
+                m => format!("In media suoni {m} ms in ritardo"),
+            };
+            g.text(&txt, cx, y + bh + 28.0, 19.0, 0.5, al(WHITE, 0.8), false);
+            y += bh + 54.0;
+            if ms.abs() > 7 && v.len() > 30 {
+                let lab = if self.applied { "Correzione applicata".to_string() } else { format!("Correggi l'offset di {ms:+} ms") };
+                if button(g, &c, Rect::new(cx - 190.0, y, 380.0, 46.0), &lab, rgb(70, 110, 230), 20.0) && !self.applied {
+                    set.offset = (set.offset + med as f64).clamp(-0.3, 0.3);
+                    self.applied = true;
+                    dirty = true;
+                }
+            }
+        }
+        match self.place {
+            Some(1) => g.text("NUOVO RECORD", cx, g.vh - 140.0, 28.0, 0.5, al(C_GOLD, 0.7 + 0.3 * (self.time * 5.0).sin()), true),
+            Some(p) => g.text(&format!("Classifica personale: {p}°"), cx, g.vh - 140.0, 23.0, 0.5, al(WHITE, 0.7), false),
+            None => g.text("Auto: punteggio non salvato", cx, g.vh - 140.0, 21.0, 0.5, al(WHITE, 0.5), false),
+        }
+        let mut go = ResultGo::Stay;
+        if button(g, &c, Rect::new(cx - 290.0, g.vh - 108.0, 280.0, 66.0), "Rigioca (R)", rgb(40, 150, 210), 27.0) || is_key_pressed(KeyCode::R) {
+            go = ResultGo::Retry;
+        }
+        if button(g, &c, Rect::new(cx + 10.0, g.vh - 108.0, 280.0, 66.0), "Brani (INVIO)", rgb(220, 110, 50), 27.0)
+            || is_key_pressed(KeyCode::Enter)
+            || is_key_pressed(KeyCode::Escape)
+        {
+            go = ResultGo::Menu;
+        }
+        let post = Post {
+            bloom: 0.55,
+            vignette: 0.4,
+            flash: if self.time > 0.75 { 0.5 * (-(self.time - 0.75) * 7.0).exp() * set.effects } else { 0.0 },
+            ..Default::default()
+        };
+        (go, post, dirty)
+    }
+}
+
+// ───────────────────────── impostazioni ─────────────────────────
+
+pub enum SetGo {
+    Stay,
+    Back,
+    Calibrate,
+}
+
+#[derive(Default)]
+pub struct SettingsUi {
+    time: f32,
+    drag: Option<usize>,
+    rebind: Option<(usize, usize)>,
+}
+
+const SIZES: [(i32, i32); 6] = [(600, 900), (800, 1200), (900, 1350), (1080, 1620), (1280, 720), (1600, 900)];
+
+impl SettingsUi {
+    pub fn frame(&mut self, g: &Gfx, set: &mut Settings, audio: &Audio) -> (SetGo, Post) {
+        self.time += get_frame_time();
+        backdrop(g, self.time, 0.2, C_BLUE);
+        let c = click(g);
+        let cx = g.vw / 2.0;
+        let (l, r) = (cx - 350.0, cx + 350.0);
+        g.text("IMPOSTAZIONI", cx, 92.0, 48.0, 0.5, WHITE, true);
+        let mut go = SetGo::Stay;
+        if !c.held {
+            self.drag = None;
+        }
+        let mut y = 160.0;
+        let step = 66.0;
+        let mut slider = |i: usize, label: &str, v: f32, txt: String, y: f32| -> f32 {
+            g.text(label, l, y, 24.0, 0.0, al(WHITE, 0.85), false);
+            let b = Rect::new(l + 290.0, y - 14.0, 290.0, 10.0);
+            let hot = Rect::new(b.x - 12.0, b.y - 16.0, b.w + 24.0, b.h + 32.0);
+            if c.down && hot.contains(c.pos) {
+                self.drag = Some(i);
+            }
+            let mut v = v;
+            if self.drag == Some(i) {
+                v = ((c.pos.x - b.x) / b.w).clamp(0.0, 1.0);
+            }
+            round_rect(b, 5.0, al(WHITE, 0.15));
+            round_rect(Rect::new(b.x, b.y, (b.w * v).max(10.0), b.h), 5.0, C_MAGENTA);
+            draw_circle(b.x + b.w * v, b.y + 5.0, 13.0, WHITE);
+            g.text(&txt, r, y, 22.0, 1.0, C_GOLD, false);
+            v
+        };
+        let m = slider(0, "Volume musica", set.music, format!("{:.0}%", set.music * 100.0), y);
+        let s = slider(1, "Volume effetti", set.sfx, format!("{:.0}%", set.sfx * 100.0), y + step);
+        if m != set.music || s != set.sfx {
+            set.music = m;
+            set.sfx = s;
+            audio.volumes(m, s);
+        }
+        let v = slider(2, "Velocità note", ((set.speed - 0.5) / 2.0) as f32, format!("{:.2}x", set.speed), y + step * 2.0);
+        set.speed = ((0.5 + v as f64 * 2.0) * 20.0).round() / 20.0;
+        set.effects = slider(3, "Effetti (lampi, scosse)", set.effects, format!("{:.0}%", set.effects * 100.0), y + step * 3.0);
+        let v = slider(4, "Offset audio", ((set.offset + 0.2) / 0.4) as f32, format!("{:+.0} ms", set.offset * 1000.0), y + step * 4.0);
+        if self.drag == Some(4) {
+            set.offset = ((v as f64 * 0.4 - 0.2) * 1000.0).round() / 1000.0;
+        }
+        y += step * 4.0 + 28.0;
+        if button(g, &c, Rect::new(l + 290.0, y, 410.0, 46.0), "Calibrazione guidata dell'offset", rgb(40, 170, 120), 20.0) {
+            go = SetGo::Calibrate;
+        }
+        y += 92.0;
+        let row = |label: &str, val: &str, y: f32| -> bool {
+            g.text(label, l, y, 24.0, 0.0, al(WHITE, 0.85), false);
+            button(g, &c, Rect::new(r - 240.0, y - 32.0, 240.0, 46.0), val, rgb(100, 90, 200), 21.0)
+        };
+        if row("Brano ovattato quando sbagli", if set.muffle_on_miss { "Attivo" } else { "Spento" }, y) {
+            set.muffle_on_miss = !set.muffle_on_miss;
+        }
+        if row("Schermo intero", if set.fullscreen { "Sì" } else { "No" }, y + 58.0) || is_key_pressed(KeyCode::F11) {
+            set.fullscreen = !set.fullscreen;
+            set_fullscreen(set.fullscreen);
+        }
+        if row("Dimensione finestra", &format!("{} x {}", set.window_w, set.window_h), y + 116.0) && !set.fullscreen {
+            let i = SIZES.iter().position(|s| *s == (set.window_w, set.window_h)).map(|i| (i + 1) % SIZES.len()).unwrap_or(0);
+            (set.window_w, set.window_h) = SIZES[i];
+            request_new_screen_size(set.window_w as f32, set.window_h as f32);
+        }
+        if row("VSync (dal prossimo avvio)", if set.vsync { "Attivo" } else { "Spento" }, y + 174.0) {
+            set.vsync = !set.vsync;
+        }
+        y += 238.0;
+
+        // ── tasti ──
+        g.text("Tasti: clicca una casella e premi il tasto nuovo", cx, y, 20.0, 0.5, al(WHITE, 0.6), false);
+        y += 20.0;
+        for (q, (n, lab)) in [(2usize, "Easy"), (3, "Normal"), (4, "Hard, Insane, Expert")].iter().enumerate() {
+            let ry = y + q as f32 * 64.0;
+            g.text(lab, l, ry + 36.0, 22.0, 0.0, al(WHITE, 0.85), false);
+            for i in 0..*n {
+                let rc = Rect::new(r - (*n - i) as f32 * 104.0 + 8.0, ry + 4.0, 96.0, 50.0);
+                let wait = self.rebind == Some((*n, i));
+                let name = if wait { "...".to_string() } else { set.keys(*n)[i].clone() };
+                if button(g, &c, rc, &name, if wait { C_GOLD } else { crate::game::lane_color(i, *n) }, 21.0) {
+                    self.rebind = Some((*n, i));
+                }
+            }
+        }
+        if let Some((n, i)) = self.rebind {
+            if is_key_pressed(KeyCode::Escape) {
+                self.rebind = None;
+                return (SetGo::Stay, Post { bloom: 0.4, vignette: 0.35, ..Default::default() });
+            }
+            if let Some(k) = KEYS.iter().find(|k| is_key_pressed(k.1)) {
+                let v = set.keys_mut(n);
+                // se il tasto era già usato in questa riga, i due si scambiano
+                if let Some(j) = v.iter().position(|x| x == k.0) {
+                    v.swap(i, j);
+                } else {
+                    v[i] = k.0.to_string();
+                }
+                self.rebind = None;
+            }
+        }
+        if button(g, &c, Rect::new(cx - 170.0, g.vh - 92.0, 340.0, 62.0), "Salva e torna (ESC)", rgb(150, 70, 190), 24.0) || is_key_pressed(KeyCode::Escape) {
+            go = SetGo::Back;
+        }
+        (go, Post { bloom: 0.4, vignette: 0.35, ..Default::default() })
+    }
+}
+
+// ───────────────────────── calibrazione ─────────────────────────
+
+pub struct Calibration {
+    track: Arc<Track>,
+    clock: GameClock,
+    taps: Vec<f64>,
+    flash: f32,
+    time: f32,
+}
+
+const CLICK: f64 = 0.5;
+
+impl Calibration {
+    pub fn new(audio: &mut Audio, input: &mut Input) -> Calibration {
+        let sr = 48000u32;
+        let mut f = vec![[0.0f32; 2]; sr as usize * 90];
+        let mut t = 1.0;
+        while t < 89.0 {
+            let s = (t * sr as f64) as usize;
+            for i in 0..1800 {
+                let x = i as f32 / sr as f32;
+                let v = (x * 1300.0 * std::f32::consts::TAU).sin() * (-x * 70.0).exp() * 0.8;
+                f[s + i] = [v, v];
+            }
+            t += CLICK;
+        }
+        let track = Arc::new(Track { sr, frames: f });
+        audio.play(&track, 0.0, 0.01);
+        let b: Vec<(usize, usize)> = ["F", "J", "SPACE"].iter().filter_map(|k| key_index(k)).map(|k| (k, 0)).collect();
+        input.begin(&b);
+        Calibration { track, clock: GameClock::new(0.0), taps: vec![], flash: 0.0, time: 0.0 }
+    }
+
+    fn result(&self) -> Option<f64> {
+        if self.taps.len() < 8 {
+            return None;
+        }
+        let mut v = self.taps[2..].to_vec(); // i primi due colpi servono a prendere il tempo
+        v.sort_by(|a, b| a.total_cmp(b));
+        Some((v[v.len() / 2] * 1000.0).round() / 1000.0)
+    }
+
+    /// `Some(None)` = annullata, `Some(Some(x))` = nuovo offset
+    pub fn frame(&mut self, g: &Gfx, audio: &mut Audio, input: &mut Input) -> (Option<Option<f64>>, Post) {
+        let dt = get_frame_time().min(0.05);
+        self.time += dt;
+        let t = self.clock.update(audio);
+        if audio.ended() {
+            audio.play(&self.track.clone(), 0.0, 0.01);
+            self.clock.reset(0.0);
+        }
+        for e in input.poll() {
+            if e.down {
+                let te = self.clock.at(e.at);
+                let d = te / CLICK;
+                if te > 0.9 {
+                    self.taps.push((d - d.round()) * CLICK);
+                    self.flash = 1.0;
+                }
+            }
+        }
+        self.flash *= (-7.0 * dt).exp();
+        let ph = (t / CLICK).rem_euclid(1.0) as f32;
+        let p = if t > 0.9 { (-ph * 5.0).exp() } else { 0.0 };
+        backdrop(g, self.time, p * 0.6, C_MAGENTA);
+        let cx = g.vw / 2.0;
+        g.text("CALIBRAZIONE", cx, 130.0, 46.0, 0.5, WHITE, true);
+        g.text("Premi F, J o SPAZIO insieme a ogni click.", cx, 190.0, 24.0, 0.5, al(WHITE, 0.8), false);
+        g.text("Segui l'orecchio, non lo schermo.", cx, 222.0, 24.0, 0.5, al(WHITE, 0.8), false);
+        g.additive(|| g.glow_at(cx, 480.0, 190.0 + 160.0 * self.flash, al(mix(C_BLUE, C_GOLD, self.flash), 0.5 + 0.4 * self.flash)));
+        draw_circle(cx, 480.0, 92.0 + 14.0 * self.flash, mix(rgb(52, 40, 96), C_GOLD, self.flash * 0.8));
+        g.text(&self.taps.len().to_string(), cx, 500.0, 60.0, 0.5, WHITE, true);
+        let bw = 560.0;
+        draw_rectangle(cx - bw / 2.0, 690.0, bw, 4.0, al(WHITE, 0.25));
+        draw_rectangle(cx - 1.0, 660.0, 2.0, 64.0, WHITE);
+        for (i, o) in self.taps.iter().rev().take(24).enumerate() {
+            let x = cx + (*o as f32 / 0.25).clamp(-1.0, 1.0) * bw / 2.0;
+            draw_rectangle(x - 2.0, 670.0, 4.0, 44.0, al(C_GOLD, 1.0 - i as f32 / 26.0));
+        }
+        let mut out = None;
+        match self.result() {
+            Some(r) => {
+                g.text(&format!("Offset: {:+.0} ms", r * 1000.0), cx, 800.0, 40.0, 0.5, C_GOLD, false);
+                g.text("INVIO per applicare, oppure continua per maggiore precisione", cx, 842.0, 20.0, 0.5, al(WHITE, 0.7), false);
+                if is_key_pressed(KeyCode::Enter) {
+                    out = Some(Some(r));
+                }
+            }
+            None => g.text(&format!("Ancora {} colpi", 8 - self.taps.len()), cx, 800.0, 30.0, 0.5, al(WHITE, 0.8), false),
+        }
+        g.text("ESC annulla", cx, 890.0, 18.0, 0.5, al(WHITE, 0.5), false);
+        if is_key_pressed(KeyCode::Escape) {
+            out = Some(None);
+        }
+        if out.is_some() {
+            audio.stop(0.05);
+            input.end();
+        }
+        (out, Post { bloom: 0.5, vignette: 0.4, ..Default::default() })
+    }
+}
