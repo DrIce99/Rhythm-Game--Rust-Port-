@@ -5,6 +5,7 @@ use crate::chart::{Chart, Diff, Note, SongMap};
 use crate::decode::Track;
 use crate::gfx::*;
 use crate::input::{key_index, Input};
+use crate::mods::{self, Mods};
 use crate::store::Settings;
 use macroquad::prelude::*;
 use macroquad::rand::gen_range;
@@ -15,6 +16,7 @@ const VANISH: f32 = 170.0;
 const HIT: f32 = 930.0;
 const DEPTH: f32 = 2.6;
 const BANDS: usize = 32;
+
 
 pub const C_BLUE: Color = Color::new(0.16, 0.62, 1.0, 1.0);
 pub const C_VIOLET: Color = Color::new(0.50, 0.38, 1.0, 1.0);
@@ -101,10 +103,15 @@ pub struct Stats {
     pub drops_total: u32,
     pub auto: bool,
     pub full_combo: bool,
+    pub mods: Mods,
+    pub failed: bool,
 }
 
 impl Stats {
     pub fn rank(&self) -> &'static str {
+        if self.failed {
+            return "F";
+        }
         match self.acc {
             a if a >= 99.95 => "SS",
             a if a >= 95.0 => "S",
@@ -134,6 +141,11 @@ pub struct Game {
     pub t: f64,
     win: (f64, f64, f64),
     auto: bool,
+    mods: Mods,
+    health: f32,
+    hp_shown: f32,
+    hp_hit: f32,
+    failed: Option<f32>,
     down: Vec<u32>,
     flash_key: Vec<f32>,
     beam: Vec<(f32, Color)>,
@@ -193,6 +205,7 @@ pub struct Game {
 
 pub fn lane_color(i: usize, k: usize) -> Color {
     match (k, i) {
+        (1, _) => C_MAGENTA,
         (_, 0) => C_BLUE,
         (4, 1) => C_VIOLET,
         (4, 2) | (3, 1) => C_MAGENTA,
@@ -205,8 +218,10 @@ fn persp(d: f32) -> f32 {
 }
 
 impl Game {
-    pub fn new(title: &str, map: Arc<SongMap>, diff: Diff, track: Arc<Track>, set: &Settings, audio: &mut Audio, input: &mut Input, auto: bool) -> Game {
-        let chart = map.charts.iter().find(|c| c.diff == diff).cloned().unwrap_or_else(|| map.charts[0].clone());
+    pub fn new(title: &str, map: Arc<SongMap>, diff: Diff, track: Arc<Track>, set: &Settings, audio: &mut Audio, input: &mut Input, mods: Mods) -> Game {
+        let base = map.charts.iter().find(|c| c.diff == diff).unwrap_or(&map.charts[0]);
+        let chart = mods::apply(base, mods);
+        let auto = mods.auto;
         let k = chart.keys;
         let mut lanes = vec![Vec::new(); k];
         for (i, n) in chart.notes.iter().enumerate() {
@@ -226,6 +241,11 @@ impl Game {
             t: 0.0,
             win: diff.windows(),
             auto,
+            mods,
+            health: 1.0,
+            hp_shown: 1.0,
+            hp_hit: 0.0,
+            failed: None,
             down: vec![0; k],
             flash_key: vec![0.0; k],
             beam: vec![(0.0, WHITE); k],
@@ -327,7 +347,8 @@ impl Game {
         if self.judged <= 0.0 { 100.0 } else { (self.weight / self.judged * 100.0) as f32 }
     }
     fn score(&self) -> u32 {
-        (self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_max_pts * 250_000.0).round() as u32 + self.bonus
+let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_max_pts * 250_000.0 + self.bonus as f64;
+        (raw * self.mods.mult() as f64).round() as u32
     }
 
     fn lane_x(&self, lane: usize, cx: f32) -> f32 {
@@ -336,6 +357,7 @@ impl Game {
     }
     fn gap(&self) -> f32 {
         match self.chart.keys {
+            1 => 300.0,
             2 => 250.0,
             3 => 190.0,
             _ => 150.0,
@@ -345,7 +367,22 @@ impl Game {
         self.gap() * self.chart.keys as f32 / 2.0 + 6.0
     }
 
+    fn hp(&mut self, d: f32) {
+        if self.mods.survival && !self.auto && self.failed.is_none() {
+            self.health = (self.health + d).clamp(0.0, 1.0);
+            if d < 0.0 {
+                self.hp_hit = 1.0;
+            }
+        }
+    }
+
     fn register(&mut self, j: Judge) {
+        self.hp(match j {
+            Judge::Perfect => mods::HP_PERFECT,
+            Judge::Good => mods::HP_GOOD,
+            Judge::Ok => mods::HP_OK,
+            Judge::Miss => mods::HP_MISS,
+        });
         self.judged += 1.0;
         self.weight += j.weight();
         self.base += j.weight();
@@ -520,6 +557,7 @@ impl Game {
             self.base += Judge::Ok.weight();
             self.counts[Judge::Ok as usize] += 1;
             self.judge_fx = Some((Judge::Ok, 1.0, 0.0));
+            self.hp(mods::HP_HOLD_BROKEN);
         }
     }
 
@@ -607,7 +645,9 @@ impl Game {
             drops_hit: self.drops_hit,
             drops_total: self.map.drops.len() as u32,
             auto: self.auto,
-            full_combo: self.counts[3] == 0,
+            full_combo: self.counts[3] == 0 && self.failed.is_none(),
+            mods: self.mods,
+            failed: self.failed.is_some(),
         }
     }
 
@@ -619,24 +659,30 @@ impl Game {
         if self.paused {
             return self.update_pause(g, set, audio, input);
         }
-        if is_key_pressed(KeyCode::Escape) {
+        let alive = self.failed.is_none();
+        if alive && is_key_pressed(KeyCode::Escape) {
             self.pause(audio, input);
             return Outcome::Continue;
         }
         let cx = g.vw / 2.0;
-        self.t = self.clock.update(audio) - set.offset;
+        self.t = if alive {
+            self.clock.update(audio) - set.offset
+        } else {
+            // durante il game over il tempo segue il nastro che rallenta
+            audio.position().map(|p| p - set.offset).unwrap_or(self.t)
+        };
         let t = self.t;
 
         // intro lunga: la si può saltare
         let first = self.chart.notes.first().map(|n| n.t).unwrap_or(0.0);
-        if t < first - 5.0 && is_key_pressed(KeyCode::Enter) {
+        if alive && t < first - 5.0 && is_key_pressed(KeyCode::Enter) {
             self.start_at(first - 3.0, 0.2, set, audio, input);
             return Outcome::Continue;
         }
 
         // ── tasti ──
         for e in input.poll() {
-            if e.lane >= self.down.len() {
+            if e.lane >= self.down.len() || !alive {
                 continue;
             }
             if e.down {
@@ -654,6 +700,9 @@ impl Game {
             }
         }
         for l in 0..self.lanes.len() {
+            if !alive {
+                break;
+            }
             if self.auto {
                 while let Some(&i) = self.lanes[l].get(self.next[l]) {
                     if self.chart.notes[i].t > t {
@@ -688,6 +737,27 @@ impl Game {
                         self.sparks.push(Spark { p, v: vec2(gen_range(-130.0, 130.0), gen_range(-560.0, -200.0)), life: 1.0, decay: 2.8, r: gen_range(2.0, 4.5), c: mix(self.beam[l].1, WHITE, 0.4) });
                     }
                 }
+            }
+        }
+
+        // ── vita ──
+        self.hp_shown += (self.health - self.hp_shown) * (1.0 - (-10.0 * dt).exp());
+        self.hp_hit *= (-5.0 * dt).exp();
+        if alive && self.mods.survival && self.health <= 0.0 {
+            self.failed = Some(0.0);
+            audio.tape_stop(1.5);
+            audio.sfx(Sfx::Miss, 1.0, 0.0);
+            audio.sfx(Sfx::Impact, 0.7, 0.0);
+            input.end();
+            self.holding.iter_mut().for_each(|h| *h = None);
+            self.shake = 26.0 * set.effects;
+            self.aberr = 0.04 * set.effects;
+            self.flash = 0.0;
+        }
+        if let Some(f) = &mut self.failed {
+            *f += dt;
+            if *f > 3.0 {
+                return Outcome::Finished(self.stats());
             }
         }
 
@@ -793,7 +863,7 @@ impl Game {
 
         // ── fine ──
         let last = self.chart.notes.iter().map(|n| n.t + n.len).fold(0.0, f64::max);
-        if t > last + 2.2 || audio.ended() {
+        if alive && (t > last + 2.2 || audio.ended()) {
             if self.finish == 0.0 {
                 audio.stop(1.4);
             }
@@ -1078,7 +1148,7 @@ impl Game {
         let last_beat = ((tn - 0.94) / 0.06).clamp(0.0, 1.0); // il vuoto subito prima del botto
         let rumble = tn.powi(3) * 5.0;
         let sh = (self.shake + rumble) * e;
-        Post {
+        let mut p = Post {
             aberration: (self.aberr + 0.004 * di * (0.4 + self.pulse) + 0.010 * self.miss_fx + 0.012 * tn.powi(2)) * e,
             shake: vec2(gen_range(-1.0, 1.0), gen_range(-1.0, 1.0)) * sh,
             zoom: 1.0 + self.zoom + (0.06 * tn.powi(2) + 0.010 * self.pulse * di) * e,
@@ -1088,7 +1158,22 @@ impl Game {
             bloom: 0.58 + 0.25 * fl + 0.12 * di + 0.10 * self.pulse * di - 0.2 * tn - 0.35 * self.flash,
             shock: [0.5, (VANISH + 130.0) / h, age * 1.5, f * (1.0 - age / 1.1).max(0.0)],
             tint: if self.miss_fx > 0.02 { [1.0, 0.25, 0.3, 0.28 * self.miss_fx] } else { [0.0; 4] },
+        };
+        if self.mods.survival {
+            // vita bassa: il bordo pulsa di rosso come un battito
+            let low = ((0.3 - self.hp_shown) / 0.3).clamp(0.0, 1.0);
+            let beat = (self.time * (5.0 + 6.0 * low)).sin().max(0.0).powi(6);
+            p.vignette += 0.35 * low * (0.5 + 0.5 * beat);
+            if low > 0.0 && p.tint[3] < 0.2 * low * beat {
+                p.tint = [1.0, 0.1, 0.15, 0.2 * low * beat];
+            }
         }
+        if let Some(f) = self.failed {
+            p.desat = p.desat.max((f / 1.2).min(1.0) * 0.9);
+            p.bloom *= 1.0 - (f / 1.5).min(0.7);
+            p.zoom += 0.04 * (f / 1.5).min(1.0);
+        }
+        p
     }
 
     fn draw_receptors(&self, g: &Gfx, cx: f32, set: &Settings, hue: Color) {
@@ -1185,6 +1270,22 @@ impl Game {
         }
     }
 
+    /// Barra della vita (Survival), lungo il bordo sinistro.
+    fn draw_health(&self, g: &Gfx) {
+        let (x, y0, y1) = (18.0, 170.0, 1040.0);
+        let hp = self.hp_shown.clamp(0.0, 1.0);
+        let low = ((0.3 - hp) / 0.3).clamp(0.0, 1.0);
+        let beat = (self.time * (5.0 + 6.0 * low)).sin().max(0.0).powi(6);
+        round_rect(Rect::new(x - 7.0, y0 - 7.0, 14.0, y1 - y0 + 14.0), 7.0, al(BLACK, 0.55));
+        let c = if hp > 0.5 { mix(C_GOLD, rgb(90, 240, 120), (hp - 0.5) * 2.0) } else { mix(rgb(255, 40, 60), C_GOLD, hp * 2.0) };
+        let top = y1 - (y1 - y0) * hp;
+        if hp > 0.002 {
+            round_rect(Rect::new(x - 4.0, top, 8.0, y1 - top), 4.0, mix(c, WHITE, 0.6 * self.hp_hit + 0.4 * beat * low));
+        }
+        g.additive(|| g.glow_at(x, top, 30.0 + 30.0 * low * beat, al(c, 0.4 + 0.5 * low * beat)));
+        g.text("VITA", x + 2.0, y1 + 34.0, 14.0, 0.5, al(c, 0.8), false);
+    }
+
     fn draw_hud(&self, g: &Gfx, cx: f32, set: &Settings) {
         let (w, h) = (g.vw, g.vh);
         let t = self.t;
@@ -1204,8 +1305,19 @@ impl Game {
         g.text(&format!("{:.2}%", self.acc()), r, 62.0, 42.0, 1.0, WHITE, false);
         g.text(self.chart.diff.name(), r, 90.0, 20.0, 1.0, al(diff_color(self.chart.diff), 0.95), false);
         g.text(&g.fit(&self.title, 17.0, half - 60.0), l, 88.0, 17.0, 0.0, al(WHITE, 0.45), false);
-        if self.auto {
-            g.text("AUTO", cx, 62.0, 26.0, 0.5, al(WHITE, 0.5 + 0.3 * (self.time * 4.0).sin()), false);
+        if self.mods.any() {
+            let m = if self.mods.ranked() { format!("{}  x{:.2}", self.mods.short(), self.mods.mult()) } else { self.mods.short() };
+            let a = if self.auto { 0.5 + 0.3 * (self.time * 4.0).sin() } else { 0.75 };
+            g.text(&g.fit(&m, 20.0, half * 2.0 - 380.0), cx, 58.0, 20.0, 0.5, al(C_GOLD, a), false);
+        }
+        if self.mods.survival {
+            self.draw_health(g);
+        }
+        if let Some(f) = self.failed {
+            let k = ((f - 0.25) / 0.35).clamp(0.0, 1.0);
+            draw_rectangle(0.0, 0.0, w, h, Color::new(0.06, 0.0, 0.01, 0.55 * k));
+            g.text_k("GAME OVER", cx, 470.0, 96.0, lerp(1.6, 1.0, k), 0.5, al(rgb(255, 60, 70), k), true);
+            g.text(&format!("{:.0}% del brano", (t / self.map.duration * 100.0).clamp(0.0, 100.0)), cx, 525.0, 24.0, 0.5, al(WHITE, 0.7 * k), false);
         }
 
         // combo al centro della pista

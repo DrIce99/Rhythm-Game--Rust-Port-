@@ -8,6 +8,7 @@ mod decode;
 mod game;
 mod gfx;
 mod input;
+mod mods;
 mod store;
 mod ui;
 
@@ -22,7 +23,7 @@ struct Run {
     song: Song,
     map: Arc<SongMap>,
     diff: Diff,
-    auto: bool,
+    mods: mods::Mods,
 }
 
 enum Screen {
@@ -115,7 +116,11 @@ async fn run() {
         let diff = Diff::ALL.iter().copied().find(|d| d.name() == args[2]).unwrap_or(Diff::Hard);
         if let Some(s) = lib.songs.iter().find(|s| s.name.contains(&args[1])) {
             if let MapState::Ready(m) = &s.state {
-                cur = Some(Run { song: s.clone(), map: m.clone(), diff, auto: args[0] == "--demo" });
+                cur = Some(Run { song: s.clone(), map: m.clone(), diff, mods: {
+                    let mut m = mods::Mods::parse(args.get(6).map(|s| s.as_str()).unwrap_or(""));
+                    m.auto |= args[0] == "--demo";
+                    m
+                } });
                 screen = Screen::Loading;
             }
         }
@@ -138,8 +143,8 @@ async fn run() {
                 match go {
                     Go::Stay => {}
                     Go::Settings => next = Some(Screen::Settings(SettingsUi::default())),
-                    Go::Play { song, map, diff, auto } => {
-                        cur = Some(Run { song, map, diff, auto });
+                    Go::Play { song, map, diff, mods } => {
+                        cur = Some(Run { song, map, diff, mods });
                         next = Some(Screen::Loading);
                     }
                 }
@@ -152,7 +157,7 @@ async fn run() {
                 loader.request(&r.song.audio);
                 if let Some(t) = loader.get(&r.song.audio) {
                     show_mouse(false);
-                    next = Some(Screen::Play(Box::new(Game::new(&r.song.name, r.map.clone(), r.diff, t, &set, &mut audio, &mut input, r.auto))));
+                    next = Some(Screen::Play(Box::new(Game::new(&r.song.name, r.map.clone(), r.diff, t, &set, &mut audio, &mut input, r.mods))));
                 } else if let Some(e) = loader.error.take() {
                     select.say(e);
                     select.enter();
@@ -174,8 +179,8 @@ async fn run() {
                     Outcome::Restart => next = Some(Screen::Loading),
                     Outcome::Finished(s) => {
                         let r = cur.as_ref().unwrap();
-                        let place = (!s.auto).then(|| {
-                            let sc = Score { score: s.score, acc: s.acc, max_combo: s.max_combo, rank: s.rank().into() };
+                        let place = (s.mods.ranked() && !s.failed).then(|| {
+                            let sc = Score { score: s.score, acc: s.acc, max_combo: s.max_combo, rank: s.rank().into(), mods: s.mods.short() };
                             scores.add(&base, &r.song.name, r.diff, sc)
                         });
                         show_mouse(true);
@@ -246,7 +251,7 @@ async fn run() {
             } else {
                 let s = p.stats();
                 let m = d.frames.iter().sum::<f32>() / d.frames.len().max(1) as f32;
-                println!("punti {} acc {:.2} combo {} conteggi {:?} drop {}/{} ms/frame {:.1} manuale {}", s.score, s.acc, s.max_combo, s.counts, s.drops_hit, s.drops_total, m * 1000.0, d.manual);
+                println!("punti {} acc {:.2} combo {} conteggi {:?} drop {}/{} ms/frame {:.1} manuale {} mods {:?} game over {}", s.score, s.acc, s.max_combo, s.counts, s.drops_hit, s.drops_total, m * 1000.0, d.manual, s.mods, s.failed);
                 if s.offsets.len() > 3 {
                     let mut o = s.offsets.clone();
                     o.sort_by(|a, b| a.total_cmp(b));

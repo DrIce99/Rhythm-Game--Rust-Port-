@@ -6,6 +6,7 @@ use crate::decode::{self, Track};
 use crate::game::{diff_color, thousands, Judge, Stats, C_BLUE, C_GOLD, C_MAGENTA, C_RED};
 use crate::gfx::*;
 use crate::input::{key_index, Input, KEYS};
+use crate::mods::{self, Mods};
 use crate::store::{Library, MapState, Scores, Settings, Song};
 use macroquad::prelude::*;
 use std::path::PathBuf;
@@ -87,14 +88,15 @@ impl Loader {
 
 pub enum Go {
     Stay,
-    Play { song: Song, map: Arc<SongMap>, diff: Diff, auto: bool },
+    Play { song: Song, map: Arc<SongMap>, diff: Diff, mods: Mods },
     Settings,
 }
 
 pub struct Select {
     pub sel: usize,
     pub diff: usize,
-    pub auto: bool,
+    pub mods: Mods,
+    stars: Option<(String, u8, Vec<(f32, usize)>)>,
     scroll: f32,
     preview: Option<String>,
     preview_t: f32,
@@ -110,7 +112,8 @@ impl Select {
         Select {
             sel: 0,
             diff: 1,
-            auto: false,
+            mods: Mods::default(),
+            stars: None,
             scroll: 0.0,
             preview: None,
             preview_t: 0.0,
@@ -176,8 +179,11 @@ impl Select {
             self.diff = self.diff.saturating_sub(1);
             audio.sfx(Sfx::Move, 0.7, -0.2);
         }
-        if is_key_pressed(KeyCode::A) {
-            self.auto = !self.auto;
+        for (i, k) in [KeyCode::Key1, KeyCode::Key2, KeyCode::S, KeyCode::A].iter().enumerate() {
+            if is_key_pressed(*k) {
+                self.mods.toggle(i);
+                audio.sfx(Sfx::Move, 0.8, 0.0);
+            }
         }
         if is_key_pressed(KeyCode::F5) && n > 0 {
             lib.regenerate(self.sel);
@@ -219,7 +225,7 @@ impl Select {
         g.text_k("RHYTHM BLAST", cx, 96.0, 62.0, 1.0 + 0.025 * pulse, 0.5, WHITE, true);
 
         // ── elenco brani ──
-        let (top, bottom) = (205.0, g.vh - 372.0);
+        let (top, bottom) = (205.0, g.vh - 430.0);
         let rowh = 78.0;
         if c.pos.y > top && c.pos.y < bottom {
             let wheel = mouse_wheel().1;
@@ -310,6 +316,15 @@ impl Select {
         // ── difficoltà ──
         let py = bottom + 34.0;
         if let Some(m) = &map {
+            // stelle ricalcolate se una mod cambia le corsie
+            let name = &cur.as_ref().unwrap().name;
+            if self.stars.as_ref().map(|s| &s.0 != name || s.1 != self.mods.fingers).unwrap_or(true) {
+                let v = m.charts.iter().map(|c| {
+                    let o = mods::apply(c, self.mods);
+                    (o.stars, o.notes.len())
+                }).collect();
+                self.stars = Some((name.clone(), self.mods.fingers, v));
+            }
             let gap = 10.0;
             let cw = (half * 2.0 - gap * 4.0) / 5.0;
             for (i, ch) in m.charts.iter().enumerate() {
@@ -328,35 +343,67 @@ impl Select {
                 }
                 let x = rc.x + cw / 2.0;
                 g.text(ch.diff.name(), x, rc.y + 34.0, 23.0, 0.5, WHITE, false);
-                let s = format!("{:.1}", ch.stars);
+                let (st, nn) = self.stars.as_ref().and_then(|s| s.2.get(i).copied()).unwrap_or((ch.stars, ch.notes.len()));
+                let s = format!("{:.1}", st);
                 let tw = g.width(&s, 27.0, false);
                 star(x - tw / 2.0 - 6.0, rc.y + 61.0, 11.0, C_GOLD);
                 g.text(&s, x + 10.0, rc.y + 70.0, 27.0, 0.5, C_GOLD, false);
-                g.text(&format!("{} note", ch.notes.len()), x, rc.y + 95.0, 16.0, 0.5, al(WHITE, 0.65), false);
+                g.text(&format!("{nn} note"), x, rc.y + 95.0, 16.0, 0.5, al(WHITE, 0.65), false);
                 match scores.best(&cur.as_ref().unwrap().name, ch.diff) {
                     Some(b) => g.text(&format!("{}  {:.1}%", b.rank, b.acc), x, rc.y + 122.0, 18.0, 0.5, rank_color(&b.rank), false),
-                    None => g.text(&format!("{} tasti", ch.keys), x, rc.y + 122.0, 16.0, 0.5, al(WHITE, 0.4), false),
+                    None => {
+                        let k = match self.mods.fingers {
+                            1 => 1,
+                            2 => ch.keys.min(2),
+                            _ => ch.keys,
+                        };
+                        g.text(&format!("{k} {}", if k == 1 { "tasto" } else { "tasti" }), x, rc.y + 122.0, 16.0, 0.5, al(WHITE, 0.4), false)
+                    }
                 }
             }
             if let Some(b) = scores.best(&cur.as_ref().unwrap().name, Diff::ALL[self.diff]) {
-                g.text(&format!("Record: {}   combo {}", thousands(b.score), b.max_combo), cx, py + 190.0, 20.0, 0.5, al(WHITE, 0.75), false);
+                let m = if b.mods.is_empty() { String::new() } else { format!("   [{}]", b.mods) };
+                g.text(&format!("Record: {}   combo {}{m}", thousands(b.score), b.max_combo), cx, py + 188.0, 20.0, 0.5, al(WHITE, 0.75), false);
             } else {
-                g.text("Ancora nessun punteggio", cx, py + 190.0, 20.0, 0.5, al(WHITE, 0.35), false);
+                g.text("Ancora nessun punteggio", cx, py + 188.0, 20.0, 0.5, al(WHITE, 0.35), false);
             }
-            if button(g, &c, Rect::new(cx - 170.0, py + 208.0, 340.0, 66.0), "GIOCA", diff_color(Diff::ALL[self.diff]), 34.0) {
+            // ── mod ──
+            let mw = (half * 2.0 - 30.0) / 4.0;
+            for (i, info) in Mods::list().iter().enumerate() {
+                let on = self.mods.is_on(i);
+                let rc = Rect::new(l + i as f32 * (mw + 10.0), py + 204.0, mw, 54.0);
+                let over = rc.contains(c.pos);
+                let col = [C_BLUE, C_MAGENTA, C_RED, C_GOLD][i];
+                round_rect(rc, 12.0, al(col, if on { 0.80 } else if over { 0.28 } else { 0.12 }));
+                if on {
+                    draw_rectangle_lines(rc.x, rc.y, rc.w, rc.h, 2.0, al(WHITE, 0.7));
+                }
+                if over && c.down {
+                    self.mods.toggle(i);
+                    audio.sfx(Sfx::Move, 0.8, (i as f32 - 1.5) * 0.25);
+                }
+                let x = rc.x + mw / 2.0;
+                g.text(&format!("{} ({})", info.name, info.key), x, rc.y + 23.0, 17.0, 0.5, al(WHITE, if on { 1.0 } else { 0.75 }), false);
+                g.text(&info.effect, x, rc.y + 44.0, 15.0, 0.5, if on { WHITE } else { al(C_GOLD, 0.7) }, false);
+            }
+            if button(g, &c, Rect::new(cx - 160.0, py + 272.0, 320.0, 62.0), "GIOCA", diff_color(Diff::ALL[self.diff]), 34.0) {
                 start = true;
             }
-            let ar = Rect::new(r - 150.0, py + 216.0, 150.0, 50.0);
-            if button(g, &c, ar, if self.auto { "Auto: sì" } else { "Auto: no" }, if self.auto { C_GOLD } else { rgb(120, 110, 190) }, 19.0) {
-                self.auto = !self.auto;
-            }
-            if button(g, &c, Rect::new(l, py + 216.0, 150.0, 50.0), "Rigenera", rgb(120, 110, 190), 19.0) {
+            let info = if !self.mods.ranked() {
+                ("Punti non salvati".to_string(), al(WHITE, 0.55))
+            } else if self.mods.any() {
+                (format!("Punti x{:.2}", self.mods.mult()), C_GOLD)
+            } else {
+                ("Nessuna mod".to_string(), al(WHITE, 0.4))
+            };
+            g.text(&info.0, r, py + 310.0, 20.0, 1.0, info.1, false);
+            if button(g, &c, Rect::new(l, py + 280.0, 150.0, 48.0), "Rigenera", rgb(120, 110, 190), 19.0) {
                 lib.regenerate(self.sel);
             }
             if start {
                 audio.sfx(Sfx::Ok, 1.0, 0.0);
                 audio.stop(0.25);
-                go = Go::Play { song: cur.clone().unwrap(), map: m.clone(), diff: Diff::ALL[self.diff], auto: self.auto };
+                go = Go::Play { song: cur.clone().unwrap(), map: m.clone(), diff: Diff::ALL[self.diff], mods: self.mods };
             }
         } else if let Some(s) = &cur {
             let msg = match &s.state {
@@ -366,7 +413,7 @@ impl Select {
             };
             g.text(&msg, cx, py + 90.0, 22.0, 0.5, al(WHITE, 0.75), false);
         }
-        g.text("Frecce: brano e difficoltà    INVIO: gioca    A: auto    F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
+        g.text("Frecce: brano e difficoltà   INVIO: gioca   1 / 2 / S / A: mod   F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
         if let Some((s, t)) = &mut self.toast {
             *t -= dt;
             let w = g.width(s, 21.0, false) + 50.0;
@@ -434,7 +481,8 @@ impl Results {
         let (a, t) = split_name(&self.song);
         g.text(&g.fit(&t, 32.0, g.vw - 60.0), cx, 70.0, 32.0, 0.5, WHITE, false);
         g.text(&g.fit(&a, 20.0, g.vw - 60.0), cx, 100.0, 20.0, 0.5, al(WHITE, 0.55), false);
-        g.text(self.diff.name(), cx, 134.0, 24.0, 0.5, diff_color(self.diff), false);
+        let dl = if s.mods.any() { format!("{}   {}", self.diff.name(), s.mods.short()) } else { self.diff.name().to_string() };
+        g.text(&dl, cx, 134.0, 24.0, 0.5, diff_color(self.diff), false);
 
         let k = (self.time / 0.75).min(1.0);
         let e = 1.0 - (1.0 - k).powi(3);
@@ -452,6 +500,9 @@ impl Results {
             g.text_k(rk, cx, 490.0, 210.0, lerp(3.0, 1.0, show), 0.5, al(rc, show), true);
         }
         let mut y = 560.0;
+        if s.failed && show > 0.0 {
+            g.text("GAME OVER", cx, 178.0, 28.0, 0.5, al(rgb(255, 70, 80), show), true);
+        }
         let mut sub = format!("{:.2}%   combo max {}", s.acc, s.max_combo);
         if s.full_combo {
             sub += "   FULL COMBO";
@@ -513,7 +564,7 @@ impl Results {
         match self.place {
             Some(1) => g.text("NUOVO RECORD", cx, g.vh - 140.0, 28.0, 0.5, al(C_GOLD, 0.7 + 0.3 * (self.time * 5.0).sin()), true),
             Some(p) => g.text(&format!("Classifica personale: {p}°"), cx, g.vh - 140.0, 23.0, 0.5, al(WHITE, 0.7), false),
-            None => g.text("Auto: punteggio non salvato", cx, g.vh - 140.0, 21.0, 0.5, al(WHITE, 0.5), false),
+            None => g.text(if s.failed { "Game over: punteggio non salvato" } else { "Auto: punteggio non salvato" }, cx, g.vh - 140.0, 21.0, 0.5, al(WHITE, 0.5), false),
         }
         let mut go = ResultGo::Stay;
         if button(g, &c, Rect::new(cx - 290.0, g.vh - 108.0, 280.0, 66.0), "Rigioca (R)", rgb(40, 150, 210), 27.0) || is_key_pressed(KeyCode::R) {
@@ -626,7 +677,7 @@ impl SettingsUi {
         // ── tasti ──
         g.text("Tasti: clicca una casella e premi il tasto nuovo", cx, y, 20.0, 0.5, al(WHITE, 0.6), false);
         y += 20.0;
-        for (q, (n, lab)) in [(2usize, "Easy"), (3, "Normal"), (4, "Hard, Insane, Expert")].iter().enumerate() {
+        for (q, (n, lab)) in [(2usize, "Easy, Just Two Fingers"), (3, "Normal"), (4, "Hard, Insane, Expert"), (1, "Just One Finger")].iter().enumerate() {
             let ry = y + q as f32 * 64.0;
             g.text(lab, l, ry + 36.0, 22.0, 0.0, al(WHITE, 0.85), false);
             for i in 0..*n {

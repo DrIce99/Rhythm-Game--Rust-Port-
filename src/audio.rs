@@ -29,6 +29,7 @@ enum Cmd {
     Sfx(Sfx, f32, f32),
     Volumes(f32, f32),
     Muffle(f32),
+    TapeStop(f32),
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +77,8 @@ struct Mixer {
     lp: [[f32; 2]; 2],
     latency: f64,
     generation: u64,
+    rate: f64,
+    rate_step: f64,
 }
 
 impl Mixer {
@@ -100,6 +103,8 @@ impl Mixer {
             lp: [[0.0; 2]; 2],
             latency: 0.0,
             generation: 0,
+            rate: 1.0,
+            rate_step: 0.0,
         }
     }
 
@@ -130,6 +135,8 @@ impl Mixer {
                     self.gain_step = 1.0 / (fade.max(0.004) * self.sr as f32);
                     self.stop_at_zero = false;
                     self.muffle = 0.0;
+                    self.rate = 1.0;
+                    self.rate_step = 0.0;
                     self.generation += 1;
                 }
                 Cmd::Pause => {
@@ -154,6 +161,8 @@ impl Mixer {
                     self.sfx = s;
                 }
                 Cmd::Muffle(v) => self.muffle = self.muffle.max(v),
+                // il nastro rallenta fino a fermarsi: l'orologio di gioco rallenta con lui
+                Cmd::TapeStop(s) => self.rate_step = 1.0 / (s.max(0.05) as f64 * self.sr),
             }
         }
         self.publish(now);
@@ -162,7 +171,7 @@ impl Mixer {
         }
         if self.playing {
             if let Some(t) = &self.track {
-                let step = t.sr as f64 / self.sr;
+                let base = t.sr as f64 / self.sr;
                 let dt = 1.0 / self.sr;
                 let n = t.frames.len();
                 let mut x = self.pos * t.sr as f64;
@@ -203,8 +212,17 @@ impl Mixer {
                         }
                         self.muffle *= decay;
                     }
-                    x += step;
-                    self.pos += dt;
+                    x += base * self.rate;
+                    self.pos += dt * self.rate;
+                    if self.rate_step > 0.0 {
+                        // curva morbida: prima scende piano, poi crolla
+                        self.rate -= self.rate_step * (0.35 + 1.3 * (1.0 - self.rate));
+                        if self.rate <= 0.0 {
+                            self.rate = 0.0;
+                            self.playing = false;
+                            break;
+                        }
+                    }
                 }
                 if self.stop_at_zero && self.gain <= 0.0 {
                     self.playing = false;
@@ -347,6 +365,9 @@ impl Audio {
     pub fn volumes(&self, music: f32, sfx: f32) {
         // curva quadratica: lo slider "suona" lineare all'orecchio
         self.tx.send(Cmd::Volumes(music * music, sfx * sfx)).ok();
+    }
+    pub fn tape_stop(&self, secs: f32) {
+        self.tx.send(Cmd::TapeStop(secs)).ok();
     }
     pub fn muffle(&self, v: f32) {
         self.tx.send(Cmd::Muffle(v)).ok();

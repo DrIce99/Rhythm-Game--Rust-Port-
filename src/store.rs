@@ -39,6 +39,8 @@ pub struct Settings {
     pub keys2: Vec<String>,
     pub keys3: Vec<String>,
     pub keys4: Vec<String>,
+    /// tasto della mod Just One Finger
+    pub keys1: Vec<String>,
 }
 
 impl Default for Settings {
@@ -58,6 +60,7 @@ impl Default for Settings {
             keys2: s(&["F", "J"]),
             keys3: s(&["F", "SPACE", "J"]),
             keys4: s(&["D", "F", "J", "K"]),
+            keys1: s(&["SPACE"]),
         }
     }
 }
@@ -79,6 +82,9 @@ impl Settings {
         if !ok(&s.keys4, 4) {
             s.keys4 = d.keys4;
         }
+        if !ok(&s.keys1, 1) {
+            s.keys1 = d.keys1;
+        }
         s.speed = s.speed.clamp(0.5, 2.5);
         s.offset = s.offset.clamp(-0.3, 0.3);
         s
@@ -90,6 +96,7 @@ impl Settings {
     }
     pub fn keys(&self, n: usize) -> &Vec<String> {
         match n {
+            1 => &self.keys1,
             2 => &self.keys2,
             3 => &self.keys3,
             _ => &self.keys4,
@@ -97,6 +104,7 @@ impl Settings {
     }
     pub fn keys_mut(&mut self, n: usize) -> &mut Vec<String> {
         match n {
+            1 => &mut self.keys1,
             2 => &mut self.keys2,
             3 => &mut self.keys3,
             _ => &mut self.keys4,
@@ -110,6 +118,8 @@ pub struct Score {
     pub acc: f32,
     pub max_combo: u32,
     pub rank: String,
+    #[serde(default)]
+    pub mods: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]

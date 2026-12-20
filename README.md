@@ -25,12 +25,33 @@ Da riga di comando: `cargo run --release -- --analyze audio/*.mp3`
 | Hard, Insane, Expert | D, F, J, K |
 
 Menu: frecce per scegliere brano e difficoltà, INVIO per giocare,
-A per la modalità automatica (guardi il livello senza giocarlo), F5 per rigenerarlo.
+1, 2, S, A per le mod (vedi sotto), F5 per rigenerare il livello.
 In partita: ESC pausa, INVIO salta l'intro lunga.
 
 Prima di tutto: **Impostazioni → Calibrazione guidata dell'offset**.
 Dopo ogni partita, la schermata dei risultati ti dice se anticipi o ritardi
 e può correggere l'offset con un clic.
+
+## Mod
+
+Si attivano nella schermata dei brani, con i pulsanti sopra GIOCA o con i tasti
+**1, 2, S, A**. Valgono su qualsiasi difficoltà e si possono combinare
+(Survival va con tutte; One Finger e Two Fingers si escludono a vicenda).
+
+| Mod | Effetto | Punti |
+|---|---|---|
+| Just One Finger (1) | Tutte le note su una sola corsia, tasto SPAZIO (modificabile) | x0.80 |
+| Just Two Fingers (2) | Le corsie si fondono in due, tasti di Easy (F, J) | x0.90 |
+| Survival (S) | Barra della vita: gli errori la svuotano, i colpi a tempo la ricaricano. A zero il brano rallenta fino a fermarsi ed è game over | x1.10 |
+| Auto (A) | Il livello si gioca da solo | non salvati |
+
+Con One Finger e Two Fingers la distanza minima tra due note della stessa corsia non conta:
+quello che prima era su due dita diventa una ripetizione veloce sullo stesso tasto.
+Note doppie e accordi diventano una nota sola, e le note tenute si accorciano
+se coprirebbero la nota successiva. Le stelle nel menu si aggiornano con la mod scelta.
+
+Il game over in Survival non salva il punteggio. Con 12 errori di fila,
+partendo dalla vita piena, si perde. Moltiplicatori e vita si regolano in cima a `src/mods.rs`.
 
 ## Cosa è cambiato rispetto alla versione Python
 
@@ -75,6 +96,7 @@ quindi il giudizio non dipende dai fotogrammi al secondo.
 src/main.rs      avvio e schermate
 src/analysis.rs  analisi musicale
 src/chart.rs     generatore dei livelli e stelle
+src/mods.rs      mod (corsie fuse, vita, moltiplicatori)
 src/game.rs      partita, giudizio, effetti
 src/ui.rs        menu, risultati, impostazioni, calibrazione
 src/audio.rs     mixer, orologio, suoni sintetizzati
