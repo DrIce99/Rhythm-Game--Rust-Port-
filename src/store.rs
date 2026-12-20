@@ -41,6 +41,10 @@ pub struct Settings {
     pub keys4: Vec<String>,
     /// tasto della mod Just One Finger
     pub keys1: Vec<String>,
+    /// One Finger x2: due tasti per l'unico pulsante
+    pub keys1d: Vec<String>,
+    /// Two Fingers x2: i primi due per il pulsante sinistro, gli altri per il destro
+    pub keys2d: Vec<String>,
 }
 
 impl Default for Settings {
@@ -61,6 +65,8 @@ impl Default for Settings {
             keys3: s(&["F", "SPACE", "J"]),
             keys4: s(&["D", "F", "J", "K"]),
             keys1: s(&["SPACE"]),
+            keys1d: s(&["F", "J"]),
+            keys2d: s(&["D", "F", "J", "K"]),
         }
     }
 }
@@ -85,6 +91,12 @@ impl Settings {
         if !ok(&s.keys1, 1) {
             s.keys1 = d.keys1;
         }
+        if !ok(&s.keys1d, 2) {
+            s.keys1d = d.keys1d;
+        }
+        if !ok(&s.keys2d, 4) {
+            s.keys2d = d.keys2d;
+        }
         s.speed = s.speed.clamp(0.5, 2.5);
         s.offset = s.offset.clamp(-0.3, 0.3);
         s
@@ -97,6 +109,8 @@ impl Settings {
     pub fn keys(&self, n: usize) -> &Vec<String> {
         match n {
             1 => &self.keys1,
+            5 => &self.keys1d,
+            6 => &self.keys2d,
             2 => &self.keys2,
             3 => &self.keys3,
             _ => &self.keys4,
@@ -105,6 +119,8 @@ impl Settings {
     pub fn keys_mut(&mut self, n: usize) -> &mut Vec<String> {
         match n {
             1 => &mut self.keys1,
+            5 => &mut self.keys1d,
+            6 => &mut self.keys2d,
             2 => &mut self.keys2,
             3 => &mut self.keys3,
             _ => &mut self.keys4,

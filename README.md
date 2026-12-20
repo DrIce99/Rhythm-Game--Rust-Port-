@@ -25,7 +25,7 @@ Da riga di comando: `cargo run --release -- --analyze audio/*.mp3`
 | Hard, Insane, Expert | D, F, J, K |
 
 Menu: frecce per scegliere brano e difficoltà, INVIO per giocare,
-1, 2, S, A per le mod (vedi sotto), F5 per rigenerare il livello.
+1, 2, 3, 4, S, A per le mod (vedi sotto), F5 per rigenerare il livello.
 In partita: ESC pausa, INVIO salta l'intro lunga.
 
 Prima di tutto: **Impostazioni → Calibrazione guidata dell'offset**.
@@ -35,23 +35,33 @@ e può correggere l'offset con un clic.
 ## Mod
 
 Si attivano nella schermata dei brani, con i pulsanti sopra GIOCA o con i tasti
-**1, 2, S, A**. Valgono su qualsiasi difficoltà e si possono combinare
-(Survival va con tutte; One Finger e Two Fingers si escludono a vicenda).
+**1, 2, 3, 4, S, A**. Valgono su qualsiasi difficoltà e si possono combinare:
+Survival e Auto vanno con tutte, le quattro mod "finger" si escludono tra loro.
 
 | Mod | Effetto | Punti |
 |---|---|---|
-| Just One Finger (1) | Tutte le note su una sola corsia, tasto SPAZIO (modificabile) | x0.80 |
-| Just Two Fingers (2) | Le corsie si fondono in due, tasti di Easy (F, J) | x0.90 |
+| 1 Finger (1) | Tutte le note su una corsia, un tasto (SPAZIO) | x0.80 |
+| 1 Finger x2 (2) | Una corsia, due tasti (F o J): le ripetizioni si alternano | x0.70 |
+| 2 Fingers (3) | Le corsie si fondono in due (F, J) | x0.90 |
+| 2 Fingers x2 (4) | Due corsie, due tasti ciascuna: D/F sinistra, J/K destra | x0.80 |
 | Survival (S) | Barra della vita: gli errori la svuotano, i colpi a tempo la ricaricano. A zero il brano rallenta fino a fermarsi ed è game over | x1.10 |
 | Auto (A) | Il livello si gioca da solo | non salvati |
 
-Con One Finger e Two Fingers la distanza minima tra due note della stessa corsia non conta:
-quello che prima era su due dita diventa una ripetizione veloce sullo stesso tasto.
-Note doppie e accordi diventano una nota sola, e le note tenute si accorciano
-se coprirebbero la nota successiva. Le stelle nel menu si aggiornano con la mod scelta.
+Con le mod a una o due corsie la distanza minima tra due note della stessa corsia non conta:
+ciò che prima era su due dita diventa una ripetizione veloce. Accordi e note doppie diventano
+una nota sola; le note tenute si accorciano se coprirebbero la nota successiva.
+Le stelle nel menu si aggiornano con la mod scelta. Tutti i tasti si cambiano in Impostazioni.
 
-Il game over in Survival non salva il punteggio. Con 12 errori di fila,
-partendo dalla vita piena, si perde. Moltiplicatori e vita si regolano in cima a `src/mods.rs`.
+Il game over in Survival non salva il punteggio (12 errori di fila, partendo dalla vita piena).
+Moltiplicatori e vita si regolano in cima a `src/mods.rs`.
+
+## Play of the Game
+
+A fine partita il gioco rimette in scena i tuoi ~10 secondi migliori, con i tasti che hai premuto
+davvero, la musica, gli effetti e la combo di quel momento. Il momento si sceglie in base a
+precisione, combo, drop presi in pieno e traguardi di combo; se subito dopo parte un drop,
+il replay comincia dal build-up. INVIO, SPAZIO o un clic lo saltano, e nei risultati
+"Rivedi il Play of the Game" (P) lo fa ripartire. In Auto non c'è.
 
 ## Cosa è cambiato rispetto alla versione Python
 
@@ -70,6 +80,10 @@ quindi il giudizio non dipende dai fotogrammi al secondo.
 - quattro strati separati: cassa, rullante, hi-hat e **melodia/growl**.
   La melodia si riconosce anche dalle note nuove che compaiono e restano,
   così entrano anche voci e synth dall'attacco morbido
+- le note seguono il suono reale, non la griglia: si agganciano al battito solo se ci stanno già
+  entro 12 ms. Voci, parlato e synth volutamente fuori tempo restano dove sono, e nelle frasi
+  "libere" la mappa segue chi canta invece della metrica (una separazione armonico/percussiva
+  trova le sillabe anche sotto la batteria)
 - drop riconosciuti come "vuoto seguito da botto a piena potenza", più le ripartenze
   forti dentro il drop
 

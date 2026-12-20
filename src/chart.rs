@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub const MAP_VERSION: u32 = 1;
+pub const MAP_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Diff {
@@ -93,7 +93,7 @@ fn rules(d: Diff) -> Rules {
             floor: 0.55,
             chords: 0.0,
             chord_gap: 9.0,
-            sub_pen: [0.45, 0.0, -9.0, -0.5, -9.0],
+            sub_pen: [0.45, 0.0, -9.0, -0.5, -0.6],
             hold_min: 1.5,
             hold_overlap: false,
         },
@@ -105,7 +105,7 @@ fn rules(d: Diff) -> Rules {
             floor: 0.48,
             chords: 0.05,
             chord_gap: 0.38,
-            sub_pen: [0.30, 0.10, -0.55, -0.15, -9.0],
+            sub_pen: [0.30, 0.10, -0.55, -0.15, -0.35],
             hold_min: 1.0,
             hold_overlap: false,
         },
@@ -117,7 +117,7 @@ fn rules(d: Diff) -> Rules {
             floor: 0.42,
             chords: 0.12,
             chord_gap: 0.19,
-            sub_pen: [0.2, 0.10, -0.12, 0.0, -0.35],
+            sub_pen: [0.2, 0.10, -0.12, 0.0, -0.12],
             hold_min: 1.0,
             hold_overlap: true,
         },
@@ -129,7 +129,7 @@ fn rules(d: Diff) -> Rules {
             floor: 0.36,
             chords: 0.20,
             chord_gap: 0.125,
-            sub_pen: [0.12, 0.06, 0.0, 0.0, -0.15],
+            sub_pen: [0.12, 0.06, 0.0, 0.0, -0.04],
             hold_min: 0.75,
             hold_overlap: true,
         },
@@ -141,7 +141,7 @@ fn rules(d: Diff) -> Rules {
             floor: 0.28,
             chords: 0.28,
             chord_gap: 0.095,
-            sub_pen: [0.08, 0.04, 0.0, 0.0, -0.05],
+            sub_pen: [0.08, 0.04, 0.0, 0.0, 0.0],
             hold_min: 0.75,
             hold_overlap: true,
         },
@@ -285,16 +285,63 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
         0.88 + 0.5 * (share - 0.25).clamp(0.0, 0.6)
     };
 
+    // ── frasi "libere": voce, parlato o synth volutamente fuori tempo ──
+    // Nell'elettronica la batteria è quantizzata: un attacco forte fuori griglia
+    // è quasi sempre voce, chop o synth, anche se "suona" come un rullante.
+    let strength = |e: &Event| e.lead.max(e.snare).max(0.8 * e.kick).max(0.6 * e.hat);
+    let mut offg: HashMap<i64, (f32, f32)> = HashMap::new();
+    for e in &a.events {
+        let v = strength(e);
+        if v > 0.6 {
+            let x = offg.entry(bar_of(e.beat)).or_default();
+            x.1 += v;
+            if e.sub == 4 {
+                x.0 += v;
+            }
+        }
+    }
+    let frac = |bar: i64| -> Option<f32> {
+        let (mut o, mut t) = (0.0, 0.0);
+        for b in bar - 1..=bar + 1 {
+            if let Some(x) = offg.get(&b) {
+                let w = if b == bar { 1.0 } else { 0.5 };
+                o += x.0 * w;
+                t += x.1 * w;
+            }
+        }
+        (t >= 2.0).then(|| o / t)
+    };
+    // quanto è "fuori griglia" questo brano di solito: si cercano le frasi che lo sono più del normale
+    let typical = {
+        let mut v: Vec<f32> = offg.keys().filter_map(|&b| frac(b)).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.get(v.len() / 2).copied().unwrap_or(0.2)
+    };
+    let free = |bar: i64| -> f32 {
+        let Some(f) = frac(bar) else { return 0.0 };
+        ((f - typical.max(0.12) - 0.06) / 0.2).max((f - 0.55) / 0.2).clamp(0.0, 1.0)
+    };
+
     // ── 2. importanza di ogni evento ──
     let mut picks: Vec<Pick> = a
         .events
         .iter()
         .map(|e| {
-            let (mut s, role, second) = role_of(e, &r.w, focus(bar_of(e.beat)));
-            s += r.sub_pen[e.sub as usize];
+            let bar = bar_of(e.beat);
+            let fr = free(bar);
+            let (mut s, mut role, mut second) = role_of(e, &r.w, focus(bar) + 0.25 * fr);
+            if e.sub == 4 {
+                // fuori griglia = parte melodica o parlata
+                s = s.max(strength(e) * r.w[3] * (focus(bar) + 0.25 * fr));
+                role = Layer::Lead;
+                second = None;
+            }
+            let pen = r.sub_pen[e.sub as usize];
+            // in una frase libera la griglia conta poco: niente premio al battito, niente multa al fuori tempo
+            s += if e.sub == 4 { pen * (1.0 - fr) + 0.15 * fr } else if e.sub == 0 { pen * (1.0 - 0.7 * fr) } else { pen };
             let on_one = e.sub == 0 && (e.beat.round() as i64 - a.downbeat as i64).rem_euclid(4) == 0;
             if on_one {
-                s += 0.12;
+                s += 0.12 * (1.0 - fr);
             }
             Pick { e, sal: s, role, second, impact: false }
         })

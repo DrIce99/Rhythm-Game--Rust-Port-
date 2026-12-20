@@ -30,6 +30,8 @@ enum Screen {
     Select,
     Loading,
     Play(Box<Game>),
+    /// Play of the Game, poi i risultati
+    Potg(Box<Game>, Box<Results>),
     Results(Box<Results>),
     Settings(SettingsUi),
     Calibrate(Box<Calibration>),
@@ -66,7 +68,12 @@ fn analyze_cli(files: &[String]) {
         let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("brano").to_string();
         match decode::load(p) {
             Ok(t) => {
-                let m = chart::build(&analysis::analyze(&t, &|_| {}));
+                let an = analysis::analyze(&t, &|_| {});
+                if let Ok(d) = std::env::var("RB_DUMP") {
+                    let v: Vec<[f64; 7]> = an.events.iter().map(|e| [e.time, e.kick as f64, e.snare as f64, e.hat as f64, e.lead as f64, e.pitch as f64, e.sub as f64]).collect();
+                    std::fs::write(format!("{d}/{name}.json"), serde_json::to_string(&v).unwrap_or_default()).ok();
+                }
+                let m = chart::build(&an);
                 println!("{name}\n  {:.2} BPM, drop: {}", m.bpm, m.drops.iter().map(|d| format!("{:.1}s", d.start)).collect::<Vec<_>>().join(", "));
                 for c in &m.charts {
                     println!("  {:<7} {:>4.1} stelle  {:>5} note", c.diff.name(), c.stars, c.notes.len());
@@ -183,8 +190,32 @@ async fn run() {
                             let sc = Score { score: s.score, acc: s.acc, max_combo: s.max_combo, rank: s.rank().into(), mods: s.mods.short() };
                             scores.add(&base, &r.song.name, r.diff, sc)
                         });
-                        show_mouse(true);
-                        next = Some(Screen::Results(Box::new(Results::new(s, r.song.name.clone(), r.diff, place))));
+                        let rep = s.potg.clone();
+                        let res = Box::new(Results::new(s, r.song.name.clone(), r.diff, place));
+                        next = Some(match (rep, loader.ready.clone()) {
+                            (Some(rep), Some((_, t))) => {
+                                let mut m = r.mods;
+                                m.survival = false;
+                                let mut gm = Game::new(&r.song.name, r.map.clone(), r.diff, t, &set, &mut audio, &mut input, m);
+                                gm.start_replay(&rep, &set, &mut audio, &mut input);
+                                Screen::Potg(Box::new(gm), res)
+                            }
+                            _ => {
+                                show_mouse(true);
+                                Screen::Results(res)
+                            }
+                        });
+                    }
+                }
+                post
+            }
+            Screen::Potg(p, _) => {
+                let out = p.update(&g, &set, &mut audio, &mut input);
+                let post = p.draw(&g, &set);
+                if !matches!(out, Outcome::Continue) {
+                    show_mouse(true);
+                    if let Screen::Potg(_, res) = std::mem::replace(&mut screen, Screen::Loading) {
+                        next = Some(Screen::Results(res));
                     }
                 }
                 post
@@ -197,6 +228,19 @@ async fn run() {
                 match go {
                     ResultGo::Stay => {}
                     ResultGo::Retry => next = Some(Screen::Loading),
+                    ResultGo::Replay => {
+                        let run = cur.as_ref().unwrap();
+                        if let (Some(rep), Some((_, t))) = (r.stats.potg.clone(), loader.ready.clone()) {
+                            let mut m = run.mods;
+                            m.survival = false;
+                            let mut gm = Game::new(&run.song.name, run.map.clone(), run.diff, t, &set, &mut audio, &mut input, m);
+                            gm.start_replay(&rep, &set, &mut audio, &mut input);
+                            show_mouse(false);
+                            if let Screen::Results(res) = std::mem::replace(&mut screen, Screen::Loading) {
+                                next = Some(Screen::Potg(Box::new(gm), res));
+                            }
+                        }
+                    }
                     ResultGo::Menu => {
                         select.enter();
                         next = Some(Screen::Select);

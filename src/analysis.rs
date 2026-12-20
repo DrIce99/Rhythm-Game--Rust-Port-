@@ -173,6 +173,55 @@ struct Features {
     tonal: Vec<f32>,
     /// novità tonale: note nuove che restano (precisa solo a ±30 ms)
     melody: Vec<f32>,
+    /// attacchi della parte armonica (voce, synth), separata dalla batteria: precisa
+    harm: Vec<f32>,
+}
+
+/// Separazione armonico/percussiva a filtri mediani: ciò che dura nel tempo è armonico,
+/// ciò che è largo in frequenza è percussivo. Poi flusso positivo della sola parte armonica.
+fn harmonic_onsets(spec: &[f32], n: usize, hb: usize) -> Vec<f32> {
+    const HT: usize = 8; // ±40 ms
+    const PF: usize = 4; // ±4 bin
+    let mut harm = vec![0.0f32; n * hb];
+    let mut w: Vec<f32> = Vec::with_capacity(2 * HT + 1);
+    for k in 0..hb {
+        for f in 0..n {
+            w.clear();
+            for g in f.saturating_sub(HT)..(f + HT + 1).min(n) {
+                w.push(spec[g * hb + k]);
+            }
+            let m = w.len() / 2;
+            let (_, h, _) = w.select_nth_unstable_by(m, |a, b| a.total_cmp(b));
+            harm[f * hb + k] = *h;
+        }
+    }
+    let mut out = vec![0.0f32; n];
+    let mut logs = vec![vec![0.0f32; hb]; 4];
+    for f in 0..n {
+        let row = &spec[f * hb..(f + 1) * hb];
+        let cur = f % 4;
+        for k in 0..hb {
+            w.clear();
+            w.extend_from_slice(&row[k.saturating_sub(PF)..(k + PF + 1).min(hb)]);
+            let m = w.len() / 2;
+            let p = *w.select_nth_unstable_by(m, |a, b| a.total_cmp(b)).1;
+            let h = harm[f * hb + k];
+            // maschera morbida: quanto di questo bin è armonico
+            let mask = h * h / (h * h + p * p + 1e-12);
+            logs[cur][k] = (1.0 + 400.0 * row[k] * mask).ln();
+        }
+        if f >= 3 {
+            let old = &logs[(f + 1) % 4];
+            let mut s = 0.0;
+            for k in 0..hb {
+                let r = old[k.saturating_sub(1)].max(old[k]).max(old[(k + 1).min(hb - 1)]);
+                s += (logs[cur][k] - r).max(0.0);
+            }
+            out[f] = s / hb as f32;
+        }
+    }
+    normalize_local(&mut out);
+    out
 }
 
 fn features(tr: &Track, progress: &dyn Fn(f32)) -> Features {
@@ -197,6 +246,10 @@ fn features(tr: &Track, progress: &dyn Fn(f32)) -> Features {
         (bin(8500.0), bin(15000.0)),
     ];
     let mut flux = vec![vec![0.0f32; n]; 5];
+    // spettro 180-4500 Hz conservato per separare la parte armonica dalle percussioni
+    let (h0, h1) = (bin(180.0), bin(4500.0));
+    let hb = h1 - h0 + 1;
+    let mut spec = vec![0.0f32; n * hb];
     let mut loud = vec![0.0f32; n];
     let mut mid_e = vec![0.0f32; n];
     let mut high_e = vec![0.0f32; n];
@@ -225,6 +278,9 @@ fn features(tr: &Track, progress: &dyn Fn(f32)) -> Features {
                 eh += m * m;
             }
             hist[cur][k] = (1.0 + 300.0 * m).ln();
+            if k >= h0 && k <= h1 {
+                spec[f * hb + k - h0] = m;
+            }
         }
         loud[f] = 10.0 * (e_all + 1e-7).log10();
         mid_e[f] = 10.0 * (em + 1e-7).log10();
@@ -244,6 +300,9 @@ fn features(tr: &Track, progress: &dyn Fn(f32)) -> Features {
             progress(0.45 * f as f32 / n as f32);
         }
     }
+
+    let harm = harmonic_onsets(&spec, n, hb);
+    progress(0.5);
 
     // ── finestra lunga: altezze e sub ──
     let fft = planner.plan_fft_forward(LONG);
@@ -376,7 +435,7 @@ fn features(tr: &Track, progress: &dyn Fn(f32)) -> Features {
         .map(|i| 1.1 * kick[i] + 1.1 * snare[i] + 0.35 * hat[i] + 0.8 * lead[i])
         .collect();
     progress(0.85);
-    Features { n, kick, snare, hat, lead, onset, sub, mid: mid_e, high: high_e, loud, activity, pitch, tonal, melody: tn }
+    Features { n, kick, snare, hat, lead, onset, sub, mid: mid_e, high: high_e, loud, activity, pitch, tonal, melody: tn, harm }
 }
 
 // ───────────────────────── tempo ─────────────────────────
@@ -1076,13 +1135,43 @@ fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
         if f.melody[i - 12..i].iter().any(|&x| x >= v) || f.melody[i + 1..i + 13].iter().any(|&x| x > v) {
             continue;
         }
-        let t = i as f64 / FPS;
+        // la novità tonale è larga: l'attacco vero è dove il flusso dei medi
+        // o l'energia salgono di più, nei 50 ms attorno
+        let (a, b) = (i - 10, (i + 10).min(n - 2));
+        let mut best = (i, 0.0f32);
+        for j in a..=b {
+            let s = f.lead[j] + 0.08 * (f.mid[j + 1] - f.mid[j.saturating_sub(1)]).max(0.0);
+            if s > best.1 {
+                best = (j, s);
+            }
+        }
+        let t = best.0 as f64 / FPS + if best.1 > 0.12 { ONSET_BIAS } else { 0.0 };
         let k = peaks.partition_point(|p| p.0 < t);
         let free = |j: usize| peaks.get(j).map(|p| (p.0 - t).abs() > 0.055).unwrap_or(true);
         if free(k) && (k == 0 || free(k - 1)) {
             soft.push((t, -v)); // segno meno = attacco morbido
         }
     }
+    // terza passata: attacchi armonici precisi (sillabe, note di synth) coperti dalla batteria
+    let hbase = moving_avg(&f.harm, 30);
+    for i in 8..n.saturating_sub(8) {
+        let v = f.harm[i];
+        if v < 0.30 || v < hbase[i] * 1.3 {
+            continue;
+        }
+        if f.harm[i - 8..i].iter().any(|&x| x >= v) || f.harm[i + 1..i + 9].iter().any(|&x| x > v) {
+            continue;
+        }
+        let t = i as f64 / FPS + ONSET_BIAS;
+        let k = peaks.partition_point(|p| p.0 < t);
+        let near = |j: usize| peaks.get(j).map(|p| (p.0 - t).abs() < 0.045).unwrap_or(false);
+        let ks = soft.partition_point(|p| p.0 < t);
+        let near_s = |j: usize| soft.get(j).map(|p| (p.0 - t).abs() < 0.045).unwrap_or(false);
+        if !near(k) && !(k > 0 && near(k - 1)) && !near_s(ks) && !(ks > 0 && near_s(ks - 1)) {
+            soft.push((t, -(0.45 + 0.5 * v.min(1.0))));
+        }
+    }
+    soft.sort_by(|a, b| a.0.total_cmp(&b.0));
     peaks.extend(soft);
     peaks.sort_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -1132,12 +1221,17 @@ fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
         let fr = (t - beats[b]) / p;
         let (whole, fr) = if fr < 0.0 { (fr.floor(), fr - fr.floor()) } else { (0.0, fr.min(1.0)) };
         let (pos, kind, dist) = snap(fr, p, trip[b]);
-        let (time, beat, sub) = if dist <= if v < 0.0 { 0.045 } else { 0.030 } {
+        // La nota segue SEMPRE il suono: si aggancia alla griglia solo se ci sta già
+        // (entro il rumore della misura). La griglia serve a classificare, non a spostare:
+        // swing, voci in anticipo e parlato restano dove sono davvero.
+        let (time, beat, sub) = if dist <= 0.012 {
             (beats[b] + (whole + pos) * p, b as f64 + whole + pos, kind)
+        } else if dist <= if v < 0.0 { 0.040 } else { 0.034 } {
+            (t, b as f64 + whole + fr, kind)
         } else {
-            (t, b as f64 + whole + fr, 4) // voce o fill fuori griglia: si tiene il tempo vero
+            (t, b as f64 + whole + fr, 4)
         };
-        if time < 0.3 || (v < 0.0 && sub == 4) {
+        if time < 0.3 || (v < 0.0 && sub == 4 && v > -0.42) {
             continue;
         }
         let m = |c: &[f32]| max_around(c, t - ONSET_BIAS, 0.0151);
@@ -1165,7 +1259,7 @@ fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
             kick: m(&f.kick),
             snare: m(&f.snare),
             hat: m(&f.hat),
-            lead: m(&f.lead).max(0.8 * max_around(&f.melody, t, 0.03)),
+            lead: m(&f.lead).max(0.8 * max_around(&f.melody, t, 0.03)).max(max_around(&f.harm, t - ONSET_BIAS, 0.0151)),
             pitch,
             sustain: (j - i1) as f64 / FPS,
         };

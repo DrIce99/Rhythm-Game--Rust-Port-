@@ -5,6 +5,8 @@ use crate::chart::{star_rating, Chart, Note};
 /// Moltiplicatori di punteggio: modificali qui.
 pub const MULT_ONE_FINGER: f32 = 0.80;
 pub const MULT_TWO_FINGERS: f32 = 0.90;
+pub const MULT_ONE_FINGER_X2: f32 = 0.70;
+pub const MULT_TWO_FINGERS_X2: f32 = 0.80;
 pub const MULT_SURVIVAL: f32 = 1.10;
 
 /// Vita in Survival: quanto si guadagna o perde a ogni giudizio.
@@ -18,6 +20,8 @@ pub const HP_HOLD_BROKEN: f32 = -0.04;
 pub struct Mods {
     /// 0 = tasti della difficoltà, 1 = Just One Finger, 2 = Just Two Fingers
     pub fingers: u8,
+    /// due tasti per ogni pulsante (si possono alternare sulle ripetizioni)
+    pub dual: bool,
     pub auto: bool,
     pub survival: bool,
 }
@@ -31,11 +35,13 @@ pub struct ModInfo {
 impl Mods {
     pub fn mult(&self) -> f32 {
         let mut m = 1.0;
-        match self.fingers {
-            1 => m *= MULT_ONE_FINGER,
-            2 => m *= MULT_TWO_FINGERS,
-            _ => {}
-        }
+        m *= match (self.fingers, self.dual) {
+            (1, false) => MULT_ONE_FINGER,
+            (1, true) => MULT_ONE_FINGER_X2,
+            (2, false) => MULT_TWO_FINGERS,
+            (2, true) => MULT_TWO_FINGERS_X2,
+            _ => 1.0,
+        };
         if self.survival {
             m *= MULT_SURVIVAL;
         }
@@ -51,12 +57,14 @@ impl Mods {
         self.fingers != 0 || self.auto || self.survival
     }
 
-    /// Le quattro mod nell'ordine dei pulsanti.
-    pub fn list() -> [ModInfo; 4] {
+    /// Le mod nell'ordine dei pulsanti.
+    pub fn list() -> [ModInfo; 6] {
         let p = |m: f32| format!("punti x{m:.2}");
         [
-            ModInfo { name: "Just One Finger", key: "1", effect: p(MULT_ONE_FINGER) },
-            ModInfo { name: "Just Two Fingers", key: "2", effect: p(MULT_TWO_FINGERS) },
+            ModInfo { name: "1 Finger", key: "1", effect: p(MULT_ONE_FINGER) },
+            ModInfo { name: "1 Finger x2", key: "2", effect: p(MULT_ONE_FINGER_X2) },
+            ModInfo { name: "2 Fingers", key: "3", effect: p(MULT_TWO_FINGERS) },
+            ModInfo { name: "2 Fingers x2", key: "4", effect: p(MULT_TWO_FINGERS_X2) },
             ModInfo { name: "Survival", key: "S", effect: p(MULT_SURVIVAL) },
             ModInfo { name: "Auto", key: "A", effect: "non salva".into() },
         ]
@@ -64,27 +72,38 @@ impl Mods {
 
     pub fn is_on(&self, i: usize) -> bool {
         match i {
-            0 => self.fingers == 1,
-            1 => self.fingers == 2,
-            2 => self.survival,
+            0 => self.fingers == 1 && !self.dual,
+            1 => self.fingers == 1 && self.dual,
+            2 => self.fingers == 2 && !self.dual,
+            3 => self.fingers == 2 && self.dual,
+            4 => self.survival,
             _ => self.auto,
         }
     }
 
     pub fn toggle(&mut self, i: usize) {
         match i {
-            0 => self.fingers = if self.fingers == 1 { 0 } else { 1 },
-            1 => self.fingers = if self.fingers == 2 { 0 } else { 2 },
-            2 => self.survival = !self.survival,
+            0..=3 => {
+                if self.is_on(i) {
+                    self.fingers = 0;
+                    self.dual = false;
+                } else {
+                    self.fingers = 1 + (i as u8) / 2;
+                    self.dual = i % 2 == 1;
+                }
+            }
+            4 => self.survival = !self.survival,
             _ => self.auto = !self.auto,
         }
     }
 
     pub fn short(&self) -> String {
         let mut v = Vec::new();
-        match self.fingers {
-            1 => v.push("1 FINGER"),
-            2 => v.push("2 FINGERS"),
+        match (self.fingers, self.dual) {
+            (1, false) => v.push("1 FINGER"),
+            (1, true) => v.push("1 FINGER x2"),
+            (2, false) => v.push("2 FINGERS"),
+            (2, true) => v.push("2 FINGERS x2"),
             _ => {}
         }
         if self.survival {
@@ -102,6 +121,8 @@ impl Mods {
             match p.trim().to_lowercase().as_str() {
                 "1" | "1 finger" => m.fingers = 1,
                 "2" | "2 fingers" => m.fingers = 2,
+                "1x2" | "1 finger x2" => (m.fingers, m.dual) = (1, true),
+                "2x2" | "2 fingers x2" => (m.fingers, m.dual) = (2, true),
                 "s" | "survival" => m.survival = true,
                 "a" | "auto" => m.auto = true,
                 _ => {}
@@ -109,6 +130,34 @@ impl Mods {
         }
         m
     }
+}
+
+/// Tasti → corsie per un livello a `keys` corsie (già trasformato da `apply`).
+pub fn bindings(set: &crate::store::Settings, keys: usize, m: Mods) -> Vec<(String, usize)> {
+    let pick = |id: usize, lane: &dyn Fn(usize) -> usize| -> Vec<(String, usize)> {
+        set.keys(id).iter().enumerate().map(|(i, k)| (k.clone(), lane(i))).collect()
+    };
+    let mut b = match (m.fingers, m.dual, keys) {
+        (1, false, _) => pick(1, &|_| 0),
+        (1, true, _) => pick(5, &|_| 0),
+        (2, true, 2) => pick(6, &|i| i / 2),
+        _ => pick(keys, &|i| i),
+    };
+    if keys == 2 && !m.dual && !b.iter().any(|x| x.0 == "SPACE") {
+        // con due tasti anche SPAZIO vale come tasto blu, come nella versione originale
+        b.push(("SPACE".into(), 0));
+    }
+    b
+}
+
+/// Nomi dei tasti di ogni corsia, per lo schermo ("D/F").
+pub fn lane_labels(b: &[(String, usize)], keys: usize) -> Vec<String> {
+    (0..keys)
+        .map(|l| {
+            let v: Vec<&str> = b.iter().filter(|x| x.1 == l && !(keys == 2 && x.0 == "SPACE" && b.iter().filter(|y| y.1 == l).count() > 1)).map(|x| x.0.as_str()).collect();
+            v.join("/")
+        })
+        .collect()
 }
 
 /// Livello giocato con meno tasti: le corsie si fondono.

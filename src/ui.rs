@@ -179,7 +179,7 @@ impl Select {
             self.diff = self.diff.saturating_sub(1);
             audio.sfx(Sfx::Move, 0.7, -0.2);
         }
-        for (i, k) in [KeyCode::Key1, KeyCode::Key2, KeyCode::S, KeyCode::A].iter().enumerate() {
+        for (i, k) in [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::S, KeyCode::A].iter().enumerate() {
             if is_key_pressed(*k) {
                 self.mods.toggle(i);
                 audio.sfx(Sfx::Move, 0.8, 0.0);
@@ -368,12 +368,12 @@ impl Select {
                 g.text("Ancora nessun punteggio", cx, py + 188.0, 20.0, 0.5, al(WHITE, 0.35), false);
             }
             // ── mod ──
-            let mw = (half * 2.0 - 30.0) / 4.0;
+            let mw = (half * 2.0 - 50.0) / 6.0;
             for (i, info) in Mods::list().iter().enumerate() {
                 let on = self.mods.is_on(i);
                 let rc = Rect::new(l + i as f32 * (mw + 10.0), py + 204.0, mw, 54.0);
                 let over = rc.contains(c.pos);
-                let col = [C_BLUE, C_MAGENTA, C_RED, C_GOLD][i];
+                let col = [C_BLUE, C_BLUE, C_MAGENTA, C_MAGENTA, C_RED, C_GOLD][i];
                 round_rect(rc, 12.0, al(col, if on { 0.80 } else if over { 0.28 } else { 0.12 }));
                 if on {
                     draw_rectangle_lines(rc.x, rc.y, rc.w, rc.h, 2.0, al(WHITE, 0.7));
@@ -383,8 +383,8 @@ impl Select {
                     audio.sfx(Sfx::Move, 0.8, (i as f32 - 1.5) * 0.25);
                 }
                 let x = rc.x + mw / 2.0;
-                g.text(&format!("{} ({})", info.name, info.key), x, rc.y + 23.0, 17.0, 0.5, al(WHITE, if on { 1.0 } else { 0.75 }), false);
-                g.text(&info.effect, x, rc.y + 44.0, 15.0, 0.5, if on { WHITE } else { al(C_GOLD, 0.7) }, false);
+                g.text(&g.fit(info.name, 16.0, mw - 8.0), x, rc.y + 22.0, 16.0, 0.5, al(WHITE, if on { 1.0 } else { 0.8 }), false);
+                g.text(&format!("{}  [{}]", info.effect, info.key), x, rc.y + 43.0, 13.0, 0.5, if on { WHITE } else { al(C_GOLD, 0.7) }, false);
             }
             if button(g, &c, Rect::new(cx - 160.0, py + 272.0, 320.0, 62.0), "GIOCA", diff_color(Diff::ALL[self.diff]), 34.0) {
                 start = true;
@@ -413,7 +413,7 @@ impl Select {
             };
             g.text(&msg, cx, py + 90.0, 22.0, 0.5, al(WHITE, 0.75), false);
         }
-        g.text("Frecce: brano e difficoltà   INVIO: gioca   1 / 2 / S / A: mod   F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
+        g.text("Frecce: brano e difficoltà   INVIO: gioca   1-4, S, A: mod   F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
         if let Some((s, t)) = &mut self.toast {
             *t -= dt;
             let w = g.width(s, 21.0, false) + 50.0;
@@ -450,6 +450,7 @@ pub enum ResultGo {
     Stay,
     Retry,
     Menu,
+    Replay,
 }
 
 pub struct Results {
@@ -562,11 +563,14 @@ impl Results {
             }
         }
         match self.place {
-            Some(1) => g.text("NUOVO RECORD", cx, g.vh - 140.0, 28.0, 0.5, al(C_GOLD, 0.7 + 0.3 * (self.time * 5.0).sin()), true),
-            Some(p) => g.text(&format!("Classifica personale: {p}°"), cx, g.vh - 140.0, 23.0, 0.5, al(WHITE, 0.7), false),
-            None => g.text(if s.failed { "Game over: punteggio non salvato" } else { "Auto: punteggio non salvato" }, cx, g.vh - 140.0, 21.0, 0.5, al(WHITE, 0.5), false),
+            Some(1) => g.text("NUOVO RECORD", cx, g.vh - 220.0, 28.0, 0.5, al(C_GOLD, 0.7 + 0.3 * (self.time * 5.0).sin()), true),
+            Some(p) => g.text(&format!("Classifica personale: {p}°"), cx, g.vh - 220.0, 23.0, 0.5, al(WHITE, 0.7), false),
+            None => g.text(if s.failed { "Game over: punteggio non salvato" } else { "Auto: punteggio non salvato" }, cx, g.vh - 220.0, 21.0, 0.5, al(WHITE, 0.5), false),
         }
         let mut go = ResultGo::Stay;
+        if s.potg.is_some() && (button(g, &c, Rect::new(cx - 200.0, g.vh - 196.0, 400.0, 50.0), "Rivedi il Play of the Game (P)", rgb(200, 150, 40), 21.0) || is_key_pressed(KeyCode::P)) {
+            go = ResultGo::Replay;
+        }
         if button(g, &c, Rect::new(cx - 290.0, g.vh - 108.0, 280.0, 66.0), "Rigioca (R)", rgb(40, 150, 210), 27.0) || is_key_pressed(KeyCode::R) {
             go = ResultGo::Retry;
         }
@@ -616,7 +620,7 @@ impl SettingsUi {
             self.drag = None;
         }
         let mut y = 160.0;
-        let step = 66.0;
+        let step = 58.0;
         let mut slider = |i: usize, label: &str, v: f32, txt: String, y: f32| -> f32 {
             g.text(label, l, y, 24.0, 0.0, al(WHITE, 0.85), false);
             let b = Rect::new(l + 290.0, y - 14.0, 290.0, 10.0);
@@ -652,7 +656,7 @@ impl SettingsUi {
         if button(g, &c, Rect::new(l + 290.0, y, 410.0, 46.0), "Calibrazione guidata dell'offset", rgb(40, 170, 120), 20.0) {
             go = SetGo::Calibrate;
         }
-        y += 92.0;
+        y += 80.0;
         let row = |label: &str, val: &str, y: f32| -> bool {
             g.text(label, l, y, 24.0, 0.0, al(WHITE, 0.85), false);
             button(g, &c, Rect::new(r - 240.0, y - 32.0, 240.0, 46.0), val, rgb(100, 90, 200), 21.0)
@@ -660,31 +664,39 @@ impl SettingsUi {
         if row("Brano ovattato quando sbagli", if set.muffle_on_miss { "Attivo" } else { "Spento" }, y) {
             set.muffle_on_miss = !set.muffle_on_miss;
         }
-        if row("Schermo intero", if set.fullscreen { "Sì" } else { "No" }, y + 58.0) || is_key_pressed(KeyCode::F11) {
+        if row("Schermo intero", if set.fullscreen { "Sì" } else { "No" }, y + 52.0) || is_key_pressed(KeyCode::F11) {
             set.fullscreen = !set.fullscreen;
             set_fullscreen(set.fullscreen);
         }
-        if row("Dimensione finestra", &format!("{} x {}", set.window_w, set.window_h), y + 116.0) && !set.fullscreen {
+        if row("Dimensione finestra", &format!("{} x {}", set.window_w, set.window_h), y + 104.0) && !set.fullscreen {
             let i = SIZES.iter().position(|s| *s == (set.window_w, set.window_h)).map(|i| (i + 1) % SIZES.len()).unwrap_or(0);
             (set.window_w, set.window_h) = SIZES[i];
             request_new_screen_size(set.window_w as f32, set.window_h as f32);
         }
-        if row("VSync (dal prossimo avvio)", if set.vsync { "Attivo" } else { "Spento" }, y + 174.0) {
+        if row("VSync (dal prossimo avvio)", if set.vsync { "Attivo" } else { "Spento" }, y + 156.0) {
             set.vsync = !set.vsync;
         }
-        y += 238.0;
+        y += 212.0;
 
         // ── tasti ──
         g.text("Tasti: clicca una casella e premi il tasto nuovo", cx, y, 20.0, 0.5, al(WHITE, 0.6), false);
         y += 20.0;
-        for (q, (n, lab)) in [(2usize, "Easy, Just Two Fingers"), (3, "Normal"), (4, "Hard, Insane, Expert"), (1, "Just One Finger")].iter().enumerate() {
-            let ry = y + q as f32 * 64.0;
-            g.text(lab, l, ry + 36.0, 22.0, 0.0, al(WHITE, 0.85), false);
-            for i in 0..*n {
-                let rc = Rect::new(r - (*n - i) as f32 * 104.0 + 8.0, ry + 4.0, 96.0, 50.0);
+        let rows = [(2usize, "Easy, 2 Fingers"), (3, "Normal"), (4, "Hard, Insane, Expert"), (1, "1 Finger"), (5, "1 Finger x2"), (6, "2 Fingers x2")];
+        for (q, (n, lab)) in rows.iter().enumerate() {
+            let ry = y + q as f32 * 54.0;
+            g.text(lab, l, ry + 34.0, 21.0, 0.0, al(WHITE, 0.85), false);
+            let cnt = set.keys(*n).len();
+            for i in 0..cnt {
+                let rc = Rect::new(r - (cnt - i) as f32 * 104.0 + 8.0, ry + 4.0, 96.0, 46.0);
                 let wait = self.rebind == Some((*n, i));
                 let name = if wait { "...".to_string() } else { set.keys(*n)[i].clone() };
-                if button(g, &c, rc, &name, if wait { C_GOLD } else { crate::game::lane_color(i, *n) }, 21.0) {
+                // colore = pulsante a cui il tasto appartiene
+                let col = match n {
+                    5 => crate::game::lane_color(0, 1),
+                    6 => crate::game::lane_color(i / 2, 2),
+                    _ => crate::game::lane_color(i, *n),
+                };
+                if button(g, &c, rc, &name, if wait { C_GOLD } else { col }, 21.0) {
                     self.rebind = Some((*n, i));
                 }
             }

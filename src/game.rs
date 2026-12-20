@@ -105,6 +105,7 @@ pub struct Stats {
     pub full_combo: bool,
     pub mods: Mods,
     pub failed: bool,
+    pub potg: Option<Replay>,
 }
 
 impl Stats {
@@ -121,6 +122,17 @@ impl Stats {
             _ => "D",
         }
     }
+}
+
+/// Il momento migliore della partita, rigiocabile: tasti registrati col tempo del brano.
+#[derive(Clone)]
+pub struct Replay {
+    pub t0: f64,
+    pub t1: f64,
+    pub keys: Vec<(f64, u8, bool)>,
+    pub combo0: u32,
+    pub flow0: f32,
+    pub label: String,
 }
 
 pub enum Outcome {
@@ -142,6 +154,7 @@ pub struct Game {
     win: (f64, f64, f64),
     auto: bool,
     mods: Mods,
+    labels: Vec<String>,
     health: f32,
     hp_shown: f32,
     hp_hit: f32,
@@ -196,6 +209,10 @@ pub struct Game {
     last_beat: i64,
     // stato
     pub paused: bool,
+    rec: Vec<(f64, u8, bool)>,
+    /// tempo, peso, tipo (0-3 giudizio, 4 muro, 5 traguardo combo), combo, flusso
+    jlog: Vec<(f64, f32, u8, u32, f32)>,
+    replay: Option<(Replay, usize)>,
     pause_sel: usize,
     finish: f32,
     fade: f32,
@@ -242,6 +259,7 @@ impl Game {
             win: diff.windows(),
             auto,
             mods,
+            labels: Vec::new(),
             health: 1.0,
             hp_shown: 1.0,
             hp_hit: 0.0,
@@ -292,6 +310,9 @@ impl Game {
             pulse: 0.0,
             last_beat: -1,
             paused: false,
+            rec: Vec::with_capacity(4096),
+            jlog: Vec::with_capacity(4096),
+            replay: None,
             pause_sel: 0,
             finish: 0.0,
             fade: 0.0,
@@ -312,16 +333,9 @@ impl Game {
         self.clock.reset(from);
         self.t = from - set.offset;
         let k = self.chart.keys;
-        let names = set.keys(k);
-        let mut b: Vec<(usize, usize)> = names.iter().enumerate().filter_map(|(l, n)| key_index(n).map(|i| (i, l))).collect();
-        if k == 2 {
-            // in Easy anche SPAZIO vale come tasto blu, come nella versione originale
-            if let Some(s) = key_index("SPACE") {
-                if !b.iter().any(|x| x.0 == s) {
-                    b.push((s, 0));
-                }
-            }
-        }
+        let names = mods::bindings(set, k, self.mods);
+        self.labels = mods::lane_labels(&names, k);
+        let b: Vec<(usize, usize)> = names.iter().filter_map(|(n, l)| key_index(n).map(|i| (i, *l))).collect();
         input.begin(&b);
         for d in self.down.iter_mut() {
             *d = 0;
@@ -329,6 +343,78 @@ impl Game {
     }
 
     /// Salta a un punto del brano (usato per l'intro e per le prove automatiche).
+    /// Fa partire il replay di un momento registrato.
+    pub fn start_replay(&mut self, r: &Replay, set: &Settings, audio: &mut Audio, input: &mut Input) {
+        let i = r.keys.partition_point(|k| k.0 < r.t0 - 0.05);
+        self.replay = Some((r.clone(), i));
+        self.seek(r.t0, set, audio, input);
+        self.combo = r.combo0;
+        self.flow = r.flow0;
+        self.fade = 0.0;
+        self.time = 0.0;
+    }
+
+    /// Sceglie i ~9 secondi migliori: precisione, drop presi in pieno, traguardi di combo.
+    fn potg(&self) -> Option<Replay> {
+        let j = &self.jlog;
+        if (self.auto && std::env::var("RB_POTG_AUTO").is_err()) || j.iter().filter(|x| x.2 <= 2).count() < 12 {
+            return None;
+        }
+        const LEN: f64 = 9.0;
+        let w = |x: &(f64, f32, u8, u32, f32)| {
+            let d = self.map.drops.iter().any(|d| x.0 >= d.start && x.0 < d.end);
+            x.1 * if d && x.1 > 0.0 { 1.5 } else { 1.0 } * (1.0 + x.3.min(200) as f32 / 400.0)
+        };
+        let (mut best, mut bi) = (f32::MIN, 0usize);
+        let (mut b, mut sum) = (0usize, 0.0f32);
+        for a in 0..j.len() {
+            while b < j.len() && j[b].0 < j[a].0 + LEN {
+                sum += w(&j[b]);
+                b += 1;
+            }
+            if sum > best {
+                best = sum;
+                bi = a;
+            }
+            sum -= w(&j[a]);
+        }
+        let start = j[bi].0;
+        let mut t0 = start - 1.6;
+        // se poco dopo parte un drop, si comincia dal build-up: il botto fa parte dello spettacolo
+        if let Some(d) = self.map.drops.iter().find(|d| d.start > t0 && d.start < t0 + 4.0) {
+            t0 = d.start - 4.0;
+        }
+        let last = j.last().map(|x| x.0).unwrap_or(t0);
+        let t1 = (t0 + LEN + 2.4).min(last + 0.8);
+        let inside: Vec<_> = j.iter().filter(|x| x.0 >= t0 && x.0 <= t1).collect();
+        let (mut run, mut top) = (0, 0);
+        for x in &inside {
+            match x.2 {
+                0 => {
+                    run += 1;
+                    top = top.max(run);
+                }
+                1..=3 => run = 0,
+                _ => {}
+            }
+        }
+        let walls = inside.iter().filter(|x| x.2 == 4).count();
+        let label = if walls > 0 {
+            format!("Drop preso in pieno, {top} PERFECT di fila")
+        } else {
+            format!("{top} PERFECT di fila")
+        };
+        let prev = j.iter().take_while(|x| x.0 < t0).last();
+        Some(Replay {
+            t0,
+            t1,
+            keys: self.rec.iter().filter(|k| k.0 >= t0 - 1.0 && k.0 <= t1 + 0.5).copied().collect(),
+            combo0: prev.map(|x| x.3).unwrap_or(0),
+            flow0: prev.map(|x| x.4).unwrap_or(0.0),
+            label,
+        })
+    }
+
     pub fn seek(&mut self, t: f64, set: &Settings, audio: &mut Audio, input: &mut Input) {
         self.start_at(t, 0.15, set, audio, input);
         for (i, n) in self.chart.notes.iter().enumerate() {
@@ -410,6 +496,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             self.register(Judge::Miss);
         }
         self.judge_fx = Some((Judge::Miss, 1.0, 0.0));
+        self.jlog.push((n.t, -6.0, 3, 0, self.flow));
         self.miss_fx = 1.0;
         if set.muffle_on_miss {
             audio.muffle(0.8);
@@ -433,6 +520,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         if self.wall_hits[e].0 as usize >= self.chart.keys && !self.wall_hits[e].1 {
             let real = self.events[e].2;
             self.bonus += if real { 10_000 } else { 4_000 };
+            self.jlog.push((n.t, if real { 18.0 } else { 9.0 }, 4, self.combo, self.flow));
             if real {
                 self.drops_hit += 1;
             }
@@ -462,6 +550,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             self.marks.remove(0);
         }
         self.judge_fx = Some((j, 1.0, diff as f32));
+        self.jlog.push((n.t, [3.0, 2.0, 0.5, 0.0][j as usize], j as u8, self.combo, self.flow));
         let x = self.lane_x(lane, cx);
         let side = (x - cx) / self.road();
         let s = [Sfx::Kick, Sfx::Snare, Sfx::Hat, Sfx::Lead][(n.layer as usize).min(3)];
@@ -502,6 +591,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         }
         let c = self.combo;
         if c == 50 || (c > 0 && c % 100 == 0) {
+            self.jlog.push((n.t, 6.0, 5, c, self.flow));
             let txt = format!("{c} COMBO");
             let cc = [C_BLUE, C_MAGENTA, C_RED, C_GOLD][((c / 100) as usize).min(3)];
             if self.slam.as_ref().map(|s| s.0 > 0.5).unwrap_or(true) {
@@ -646,6 +736,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             drops_total: self.map.drops.len() as u32,
             auto: self.auto,
             full_combo: self.counts[3] == 0 && self.failed.is_none(),
+            potg: if self.replay.is_some() { None } else { self.potg() },
             mods: self.mods,
             failed: self.failed.is_some(),
         }
@@ -660,7 +751,14 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             return self.update_pause(g, set, audio, input);
         }
         let alive = self.failed.is_none();
-        if alive && is_key_pressed(KeyCode::Escape) {
+        if self.replay.is_some() {
+            let skip = is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) || is_mouse_button_pressed(MouseButton::Left);
+            let over = self.replay.as_ref().map(|r| self.t > r.0.t1).unwrap_or(false);
+            if (skip || over) && self.finish == 0.0 {
+                audio.stop(if skip { 0.3 } else { 1.0 });
+                self.finish = 0.0001;
+            }
+        } else if alive && is_key_pressed(KeyCode::Escape) {
             self.pause(audio, input);
             return Outcome::Continue;
         }
@@ -675,27 +773,42 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
 
         // intro lunga: la si può saltare
         let first = self.chart.notes.first().map(|n| n.t).unwrap_or(0.0);
-        if alive && t < first - 5.0 && is_key_pressed(KeyCode::Enter) {
+        if alive && self.replay.is_none() && t < first - 5.0 && is_key_pressed(KeyCode::Enter) {
             self.start_at(first - 3.0, 0.2, set, audio, input);
             return Outcome::Continue;
         }
 
         // ── tasti ──
-        for e in input.poll() {
-            if e.lane >= self.down.len() || !alive {
+        let polled = input.poll();
+        let evs: Vec<(usize, bool, f64)> = match &mut self.replay {
+            // replay: gli stessi tasti, agli stessi istanti del brano
+            Some((r, i)) => {
+                let mut v = Vec::new();
+                while *i < r.keys.len() && r.keys[*i].0 <= t {
+                    let k = r.keys[*i];
+                    v.push((k.1 as usize, k.2, k.0));
+                    *i += 1;
+                }
+                v
+            }
+            None => polled.iter().map(|e| (e.lane, e.down, self.clock.at(e.at) - set.offset)).collect(),
+        };
+        for (lane, down, te) in evs {
+            if lane >= self.down.len() || !alive {
                 continue;
             }
-            if e.down {
-                self.down[e.lane] += 1;
+            if self.replay.is_none() {
+                self.rec.push((te, lane as u8, down));
+            }
+            if down {
+                self.down[lane] += 1;
                 if !self.auto {
-                    let te = self.clock.at(e.at) - set.offset;
-                    self.press(e.lane, te, cx, set, audio);
+                    self.press(lane, te, cx, set, audio);
                 }
             } else {
-                self.down[e.lane] = self.down[e.lane].saturating_sub(1);
-                if !self.auto && self.down[e.lane] == 0 {
-                    let te = self.clock.at(e.at) - set.offset;
-                    self.end_hold(e.lane, te, cx);
+                self.down[lane] = self.down[lane].saturating_sub(1);
+                if !self.auto && self.down[lane] == 0 {
+                    self.end_hold(lane, te, cx);
                 }
             }
         }
@@ -862,6 +975,14 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         self.fade = (self.fade + dt * 1.6).min(1.0);
 
         // ── fine ──
+        if self.replay.is_some() && self.finish > 0.0 {
+            self.finish += dt;
+            if self.finish > 1.0 {
+                input.end();
+                return Outcome::Quit;
+            }
+            return Outcome::Continue;
+        }
         let last = self.chart.notes.iter().map(|n| n.t + n.len).fold(0.0, f64::max);
         if alive && (t > last + 2.2 || audio.ended()) {
             if self.finish == 0.0 {
@@ -1140,6 +1261,9 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             draw_rectangle(0.0, 0.0, w, h, Color::new(0.0, 0.0, 0.0, a.min(1.0)));
         }
 
+        if self.replay.is_some() {
+            self.draw_potg(g);
+        }
         if self.paused {
             return Post { bloom: 0.5, ..Default::default() };
         }
@@ -1168,6 +1292,13 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
                 p.tint = [1.0, 0.1, 0.15, 0.2 * low * beat];
             }
         }
+        if self.replay.is_some() {
+            p.zoom += 0.035 * (self.time / 10.0).min(1.0);
+            p.vignette += 0.1;
+            if self.time < 0.3 {
+                p.flash = p.flash.max(0.5 * (1.0 - self.time / 0.3));
+            }
+        }
         if let Some(f) = self.failed {
             p.desat = p.desat.max((f / 1.2).min(1.0) * 0.9);
             p.bloom *= 1.0 - (f / 1.5).min(0.7);
@@ -1190,7 +1321,8 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             draw_circle(x, HIT, rad, al(rgb(8, 5, 20), 0.85));
             draw_circle(x, HIT, rad - 5.0, al(c, 0.10 + 0.55 * f));
             draw_poly_lines(x, HIT, 56, rad, 0.0, 4.0 + 2.5 * f, mix(al(c, 0.9), WHITE, 0.15 + 0.6 * f));
-            let name = &set.keys(k)[l];
+            let _ = set;
+            let name = &self.labels[l];
             let sz = if name.len() > 2 { 17.0 } else { 25.0 };
             g.text(name, x, HIT + 84.0, sz, 0.5, al(mix(c, WHITE, 0.45), 0.85), false);
         }
@@ -1267,6 +1399,36 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
                 2 => draw_circle(x, y, r * 0.16, al(WHITE, 0.9 * fade)),
                 _ => draw_circle(x, y, r * 0.36, al(WHITE, 0.88 * fade)),
             }
+        }
+    }
+
+    /// Cornice cinematografica del Play of the Game.
+    fn draw_potg(&self, g: &Gfx) {
+        let Some((r, _)) = &self.replay else { return };
+        let (w, h, cx) = (g.vw, g.vh, g.vw / 2.0);
+        let k = (self.time / 0.6).min(1.0);
+        let e = 1.0 - (1.0 - k).powi(3);
+        let bh = 110.0 * e;
+        draw_rectangle(0.0, 0.0, w, bh, BLACK);
+        draw_rectangle(0.0, h - bh, w, bh, BLACK);
+        let a = e;
+        g.text("PLAY OF THE GAME", cx, bh - 44.0, 30.0, 0.5, al(C_GOLD, a), true);
+        g.text(&g.fit(&r.label, 19.0, w - 60.0), cx, bh - 16.0, 19.0, 0.5, al(WHITE, 0.75 * a), false);
+        let blink = (self.time * 3.0).sin() > 0.0;
+        if blink {
+            draw_circle(30.0, h - bh + 52.0, 8.0, al(rgb(255, 50, 60), a));
+        }
+        g.text("REPLAY", 46.0, h - bh + 59.0, 19.0, 0.0, al(WHITE, 0.8 * a), false);
+        g.text(&format!("{}  {}", self.chart.diff.name(), self.mods.short()), w - 24.0, h - bh + 59.0, 19.0, 1.0, al(diff_color(self.chart.diff), a), false);
+        g.text("INVIO per saltare", cx, h - bh + 92.0, 16.0, 0.5, al(WHITE, 0.4 * a), false);
+        // titolo d'apertura
+        if self.time < 2.2 {
+            let t = self.time;
+            let inn = (t / 0.25).min(1.0);
+            let out = ((2.2 - t) / 0.5).min(1.0);
+            let s = lerp(1.8, 1.0, 1.0 - (1.0 - inn).powi(3));
+            g.text_k("PLAY OF", cx, h * 0.36, 86.0, s, 0.5, al(WHITE, inn * out), true);
+            g.text_k("THE GAME", cx, h * 0.36 + 96.0, 86.0, s, 0.5, al(C_GOLD, inn * out), true);
         }
     }
 
