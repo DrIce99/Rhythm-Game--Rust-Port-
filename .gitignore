@@ -3,3 +3,5 @@
 /scores.json
 /settings.json
 *.exe
+/online/release
+/online/sorgenti

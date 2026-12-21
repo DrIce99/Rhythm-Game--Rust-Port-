@@ -90,6 +90,7 @@ pub enum Go {
     Stay,
     Play { song: Song, map: Arc<SongMap>, diff: Diff, mods: Mods },
     Settings,
+    Online,
 }
 
 pub struct Select {
@@ -302,10 +303,14 @@ impl Select {
         quad([vec2(0.0, bottom), vec2(g.vw, bottom), vec2(g.vw, bottom + 26.0), vec2(0.0, bottom + 26.0)], [al(b, 0.0), al(b, 0.0), b, b]);
         draw_rectangle(0.0, bottom + 26.0, g.vw, g.vh, b);
         draw_rectangle(0.0, 124.0, g.vw, top - 124.0, a);
-        if button(g, &c, Rect::new(l, 134.0, half - 8.0, 54.0), "+ Aggiungi brani", rgb(220, 50, 130), 24.0) {
+        let bw = (half * 2.0 - 20.0) / 3.0;
+        if button(g, &c, Rect::new(l + bw + 10.0, 134.0, bw, 54.0), "Brani online", rgb(210, 150, 30), 22.0) {
+            go = Go::Online;
+        }
+        if button(g, &c, Rect::new(l, 134.0, bw, 54.0), "+ Aggiungi brani", rgb(220, 50, 130), 22.0) {
             lib.import_dialog();
         }
-        if button(g, &c, Rect::new(cx + 8.0, 134.0, half - 8.0, 54.0), "Impostazioni", rgb(70, 110, 230), 24.0) {
+        if button(g, &c, Rect::new(l + 2.0 * (bw + 10.0), 134.0, bw, 54.0), "Impostazioni", rgb(70, 110, 230), 22.0) {
             go = Go::Settings;
         }
         if n == 0 {

@@ -63,6 +63,31 @@ precisione, combo, drop presi in pieno e traguardi di combo; se subito dopo part
 il replay comincia dal build-up. INVIO, SPAZIO o un clic lo saltano, e nei risultati
 "Rivedi il Play of the Game" (P) lo fa ripartire. In Auto non c'è.
 
+## Brani online
+
+Dalla schermata dei brani, **Brani online** apre il catalogo: per ogni brano mostra licenza,
+BPM, durata, peso e stelle delle 5 difficoltà. **Scarica** installa audio e livello già pronto
+(con controllo SHA-256 del file). Il catalogo sta nella release `songs` di
+[DrIce99/Rhythm-Game--Rust-Port-](https://github.com/DrIce99/Rhythm-Game--Rust-Port-/releases/tag/songs);
+l'indirizzo si può cambiare in `settings.json` (`catalog_url`).
+
+Per aggiungere brani:
+1. copia il file in `online/sorgenti/` (meglio `.ogg` o `.mp3`)
+2. aggiungi una voce in `online/brani.json`:
+   ```json
+   { "file": "sorgenti/Artista - Titolo.ogg", "artist": "Artista", "title": "Titolo",
+     "license": "CC BY 4.0", "license_url": "https://creativecommons.org/licenses/by/4.0/",
+     "source_url": "pagina da cui l'hai preso" }
+   ```
+3. lancia `.\online\pubblica.ps1` (serve [GitHub CLI](https://cli.github.com), `gh auth login`).
+   Senza GitHub CLI lo script prepara comunque `online/release/`: trascina quei file
+   in una release con tag `songs` dalla pagina web del repo.
+
+Metti in catalogo solo brani tuoi o con licenza che ne permette la ridistribuzione:
+CC0, CC BY, CC BY-SA (e anche le varianti NC, visto che il gioco è gratuito), sempre con
+autore e licenza compilati. "Free download" da SoundCloud o Hypeddit non basta: permette
+di scaricare il brano, non di ridistribuirlo.
+
 ## Cosa è cambiato rispetto alla versione Python
 
 **Fluidità.** Niente più librosa durante la partita: lo spettro si calcola con una sola FFT
@@ -111,6 +136,7 @@ src/main.rs      avvio e schermate
 src/analysis.rs  analisi musicale
 src/chart.rs     generatore dei livelli e stelle
 src/mods.rs      mod (corsie fuse, vita, moltiplicatori)
+src/online.rs    catalogo online, download e pubblicazione
 src/game.rs      partita, giudizio, effetti
 src/ui.rs        menu, risultati, impostazioni, calibrazione
 src/audio.rs     mixer, orologio, suoni sintetizzati

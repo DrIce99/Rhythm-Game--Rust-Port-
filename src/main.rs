@@ -9,6 +9,7 @@ mod game;
 mod gfx;
 mod input;
 mod mods;
+mod online;
 mod store;
 mod ui;
 
@@ -34,6 +35,7 @@ enum Screen {
     Potg(Box<Game>, Box<Results>),
     Results(Box<Results>),
     Settings(SettingsUi),
+    Online(online::OnlineUi),
     Calibrate(Box<Calibration>),
 }
 
@@ -53,6 +55,20 @@ fn conf() -> Conf {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args.first().map(|a| a.starts_with("--")).unwrap_or(false) {
+        // l'eseguibile non ha una console sua: per i comandi usa quella da cui è lanciato
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
+    if args.first().map(|a| a == "--publish").unwrap_or(false) && args.len() >= 3 {
+        if let Err(e) = online::publish(std::path::Path::new(&args[1]), std::path::Path::new(&args[2])) {
+            eprintln!("Errore: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().map(|a| a == "--analyze").unwrap_or(false) {
         return analyze_cli(&args[1..]);
     }
@@ -150,6 +166,7 @@ async fn run() {
                 match go {
                     Go::Stay => {}
                     Go::Settings => next = Some(Screen::Settings(SettingsUi::default())),
+                    Go::Online => next = Some(Screen::Online(online::OnlineUi::new(&base, &set))),
                     Go::Play { song, map, diff, mods } => {
                         cur = Some(Run { song, map, diff, mods });
                         next = Some(Screen::Loading);
@@ -245,6 +262,15 @@ async fn run() {
                         select.enter();
                         next = Some(Screen::Select);
                     }
+                }
+                post
+            }
+            Screen::Online(o) => {
+                let (back, post) = o.frame(&g);
+                if back {
+                    lib.scan();
+                    select.enter();
+                    next = Some(Screen::Select);
                 }
                 post
             }

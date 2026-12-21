@@ -45,6 +45,8 @@ pub struct Settings {
     pub keys1d: Vec<String>,
     /// Two Fingers x2: i primi due per il pulsante sinistro, gli altri per il destro
     pub keys2d: Vec<String>,
+    /// indirizzo del catalogo dei brani online
+    pub catalog_url: String,
 }
 
 impl Default for Settings {
@@ -67,6 +69,7 @@ impl Default for Settings {
             keys1: s(&["SPACE"]),
             keys1d: s(&["F", "J"]),
             keys2d: s(&["D", "F", "J", "K"]),
+            catalog_url: crate::online::DEFAULT_CATALOG.into(),
         }
     }
 }
