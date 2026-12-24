@@ -65,8 +65,10 @@ pub struct Analysis {
     /// indice (mod 4) del battito che apre la battuta
     pub downbeat: usize,
     pub drops: Vec<Drop>,
-    /// ripartenze forti dentro i drop
+    /// ripartenze forti dentro i drop (non più usate: ora ci sono le pause)
     pub impacts: Vec<f64>,
+    /// pause dentro i drop, anche brevi: (inizio, ripartenza)
+    pub breaks: Vec<(f64, f64)>,
     /// intensità 0..1 per battito
     pub energy: Vec<f32>,
     pub events: Vec<Event>,
@@ -1056,17 +1058,6 @@ fn find_drops(bf: &BeatFeat, beats: &[f64], down: usize, duration: f64) -> (Vec<
         if power < 0.25 || b <= start + 12 {
             continue;
         }
-        // ripartenze forti dentro lo stesso drop
-        let mut last = start;
-        let mut i = start + 16;
-        while i + 8 < b {
-            let local = (i.saturating_sub(4)..(i + 5).min(n)).all(|k| hit[k] <= hit[i]);
-            if local && i % 4 == down && i - last >= 16 && hit[i] > (hit[start] * 0.38).max(1.1) {
-                impacts.push(beats[i]);
-                last = i;
-            }
-            i += 1;
-        }
         let end = if b < n { beats[b] } else { duration };
         drops.push(Drop { start: beats[start], end, power });
     }
@@ -1082,6 +1073,50 @@ fn find_drops(bf: &BeatFeat, beats: &[f64], down: usize, duration: f64) -> (Vec<
         }
     }
     (drops, impacts, energy)
+}
+
+/// Pause dentro i drop: il volume crolla per almeno mezzo battito e poi riparte.
+fn find_breaks(f: &Features, beats: &[f64], drops: &[Drop]) -> Vec<(f64, f64)> {
+    let loud = moving_avg(&f.loud, 8); // ±40 ms
+    let mut out = Vec::new();
+    let nb = beats.len();
+    if nb < 4 {
+        return out;
+    }
+    let per = (beats[nb - 1] - beats[0]) / (nb - 1) as f64;
+    for d in drops {
+        let (a, b) = (((d.start + per) * FPS) as usize, ((d.end * FPS) as usize).min(loud.len()));
+        if b <= a + 100 {
+            continue;
+        }
+        let mut v = loud[a..b].to_vec();
+        v.sort_by(|x, y| x.total_cmp(y));
+        let body = v[v.len() * 6 / 10];
+        let (low, back) = (body - 11.0, body - 5.0);
+        let mut i = a;
+        while i < b {
+            if loud[i] >= low {
+                i += 1;
+                continue;
+            }
+            let s = i;
+            while i < b && loud[i] < back {
+                i += 1;
+            }
+            let (t0, t1) = (s as f64 / FPS, i as f64 / FPS);
+            let len = t1 - t0;
+            // pausa vera: almeno un terzo di battito, al massimo 8 battiti (oltre, il drop è finito)
+            if len >= (0.30 * per).max(0.12) && len <= 8.0 * per && i < b && t1 < d.end - 2.0 * per {
+                // la ripartenza cade quasi sempre su un battito: se è lì vicino, ci si aggancia
+                let k = beats.partition_point(|x| *x < t1);
+                let near = [k.saturating_sub(1), k.min(nb - 1)].into_iter().map(|j| beats[j]).min_by(|x, y| (x - t1).abs().total_cmp(&(y - t1).abs())).unwrap();
+                let t1 = if (near - t1).abs() < 0.07 { near } else { t1 };
+                out.push((t0, t1));
+            }
+            i += 1;
+        }
+    }
+    out
 }
 
 // ───────────────────────── eventi ─────────────────────────
@@ -1295,9 +1330,10 @@ pub fn analyze(tr: &Track, progress: &dyn Fn(f32)) -> Analysis {
     let bf = beat_features(&f, &beats, duration);
     let downbeat = find_downbeat(&f, &bf, &beats);
     let (drops, impacts, energy) = find_drops(&bf, &beats, downbeat, duration);
+    let breaks = find_breaks(&f, &beats, &drops);
     let events = find_events(&f, &beats, duration);
     progress(1.0);
-    Analysis { duration, segments, beats, downbeat, drops, impacts, energy, events }
+    Analysis { duration, segments, beats, downbeat, drops, impacts, energy, events, breaks }
 }
 
 #[cfg(test)]

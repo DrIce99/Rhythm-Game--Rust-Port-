@@ -89,6 +89,9 @@ fn analyze_cli(files: &[String]) {
                     let v: Vec<[f64; 7]> = an.events.iter().map(|e| [e.time, e.kick as f64, e.snare as f64, e.hat as f64, e.lead as f64, e.pitch as f64, e.sub as f64]).collect();
                     std::fs::write(format!("{d}/{name}.json"), serde_json::to_string(&v).unwrap_or_default()).ok();
                 }
+                if std::env::var("RB_BRK").is_ok() {
+                    println!("  drop {:?}\n  pause {:?}", an.drops.iter().map(|d| (d.start, d.end)).collect::<Vec<_>>(), an.breaks.iter().map(|b| (format!("{:.2}", b.0), format!("{:.2}", b.1 - b.0))).collect::<Vec<_>>());
+                }
                 let m = chart::build(&an);
                 println!("{name}\n  {:.2} BPM, drop: {}", m.bpm, m.drops.iter().map(|d| format!("{:.1}s", d.start)).collect::<Vec<_>>().join(", "));
                 for c in &m.charts {

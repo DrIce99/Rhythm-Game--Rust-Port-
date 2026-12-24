@@ -155,6 +155,7 @@ pub struct Game {
     auto: bool,
     mods: Mods,
     labels: Vec<String>,
+    resumed: f64,
     health: f32,
     hp_shown: f32,
     hp_hit: f32,
@@ -260,6 +261,7 @@ impl Game {
             auto,
             mods,
             labels: Vec::new(),
+            resumed: -1.0,
             health: 1.0,
             hp_shown: 1.0,
             hp_hit: 0.0,
@@ -875,7 +877,19 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         }
 
         // ── regia ──
-        let drop_now = self.map.drops.iter().any(|d| t >= d.start && t < d.end);
+        let in_drop = self.map.drops.iter().any(|d| t >= d.start && t < d.end);
+        // pausa dentro il drop: la modalità drop si spegne e riparte dopo, da sola
+        let paused = self.map.breaks.iter().any(|b| t >= b[0] && t < b[1]);
+        let drop_now = in_drop && !paused;
+        if let Some(b) = self.map.breaks.iter().find(|b| b[1] <= t && t - b[1] < 0.05) {
+            if self.resumed != b[1] {
+                self.resumed = b[1];
+                // ripartenza: niente botti, solo un respiro di luce
+                self.pulse = 1.0;
+                self.side_kick = [1.0; 2];
+                self.flash = self.flash.max(0.05 * set.effects);
+            }
+        }
         for e in 0..self.events.len() {
             if !self.fired[e] && t >= self.events[e].0 {
                 self.fired[e] = true;
@@ -885,7 +899,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             }
         }
         let ease = |x: f32, to: f32, k: f32| x + (to - x) * (1.0 - (-k * dt).exp());
-        self.drop_i = ease(self.drop_i, drop_now as i32 as f32, if drop_now { 9.0 } else { 1.8 });
+        self.drop_i = ease(self.drop_i, drop_now as i32 as f32, if drop_now { 9.0 } else if paused { 14.0 } else { 1.8 });
         // tensione: gli ultimi 16 battiti prima di un drop
         let mut tens = 0.0f32;
         if let Some(d) = self.map.drops.iter().find(|d| d.start > t) {
@@ -897,7 +911,8 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         }
         self.tension = if tens > self.tension { ease(self.tension, tens, 12.0) } else { ease(self.tension, tens, 18.0) };
         let want = if drop_now { 0.78 } else { 1.0 + 0.14 * tens as f64 };
-        self.approach_k += (want - self.approach_k) * (1.0 - (-(if drop_now { 11.0 } else { 3.0 }) * dt as f64).exp());
+        // in una pausa del drop le note rallentano subito, come fuori dal drop
+        self.approach_k += (want - self.approach_k) * (1.0 - (-(if drop_now { 11.0 } else if paused { 10.0 } else { 3.0 }) * dt as f64).exp());
 
         self.spectrum(dt);
         let (bi, _) = self.beat_at(t);
@@ -1173,6 +1188,17 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
                     draw_line(l.x - o, l.y, l.x - o * 1.6, l.y - hh, 4.0 * s, c);
                     draw_line(r.x + o, r.y, r.x + o * 1.6, r.y - hh, 4.0 * s, c);
                 }
+            }
+            // ripartenza dopo una pausa: una sola linea sottile che arriva con le note
+            for b in &self.map.breaks {
+                let d = depth(b[1]);
+                if !(-0.05..1.0).contains(&d) {
+                    continue;
+                }
+                let s = persp(d);
+                let a = (1.0 - d).clamp(0.0, 1.0) * 0.55;
+                let (l, r) = (edge(-1.0, s), edge(1.0, s));
+                draw_line(l.x, l.y, r.x, r.y, 2.5 * s.max(0.5), al(mix(hue, WHITE, 0.55), a));
             }
             // il portale del drop in arrivo
             for e in &self.events {

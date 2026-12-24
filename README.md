@@ -109,6 +109,14 @@ quindi il giudizio non dipende dai fotogrammi al secondo.
   entro 12 ms. Voci, parlato e synth volutamente fuori tempo restano dove sono, e nelle frasi
   "libere" la mappa segue chi canta invece della metrica (una separazione armonico/percussiva
   trova le sillabe anche sotto la batteria)
+- le frasi che si ripetono hanno la stessa sequenza di tasti: ogni battuta ha un'impronta
+  (ritmo di cassa, rullante, hi-hat e melodia, più le note della melodia anche trasposta) e,
+  se ripete una battuta precedente, ne copia note, tasti e accordi. Se nella ripetizione manca
+  un evento, la nota si ricostruisce dall'originale; una nota tenuta che bloccherebbe il pattern
+  viene accorciata
+- pause nei drop, anche brevi (da un terzo di battito): la modalità drop si spegne e riparte da
+  sola, annunciata da una sola linea sottile sulla pista. Niente muro di note: quello resta solo
+  all'inizio di ogni drop. La velocità delle note non cambia durante la pausa
 - drop riconosciuti come "vuoto seguito da botto a piena potenza", più le ripartenze
   forti dentro il drop
 
