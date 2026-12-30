@@ -9,6 +9,7 @@ mod game;
 mod gfx;
 mod input;
 mod mods;
+mod names;
 mod online;
 mod store;
 mod ui;
@@ -165,7 +166,11 @@ async fn run() {
         let mut next: Option<Screen> = None;
         let post = match &mut screen {
             Screen::Select => {
-                let (go, post) = select.frame(&g, &mut lib, &scores, &mut audio, &mut loader);
+                let sort = (set.sort, set.sort_desc);
+                let (go, post) = select.frame(&g, &mut lib, &mut set, &scores, &mut audio, &mut loader);
+                if sort != (set.sort, set.sort_desc) {
+                    set.save(&base);
+                }
                 match go {
                     Go::Stay => {}
                     Go::Settings => next = Some(Screen::Settings(SettingsUi::default())),
@@ -184,7 +189,7 @@ async fn run() {
                 loader.request(&r.song.audio);
                 if let Some(t) = loader.get(&r.song.audio) {
                     show_mouse(false);
-                    next = Some(Screen::Play(Box::new(Game::new(&r.song.name, r.map.clone(), r.diff, t, &set, &mut audio, &mut input, r.mods))));
+                    next = Some(Screen::Play(Box::new(Game::new(&r.song.label(), r.map.clone(), r.diff, t, &set, &mut audio, &mut input, r.mods))));
                 } else if let Some(e) = loader.error.take() {
                     select.say(e);
                     select.enter();
@@ -211,12 +216,12 @@ async fn run() {
                             scores.add(&base, &r.song.name, r.diff, sc)
                         });
                         let rep = s.potg.clone();
-                        let res = Box::new(Results::new(s, r.song.name.clone(), r.diff, place));
+                        let res = Box::new(Results::new(s, &r.song, r.diff, place));
                         next = Some(match (rep, loader.ready.clone()) {
                             (Some(rep), Some((_, t))) => {
                                 let mut m = r.mods;
                                 m.survival = false;
-                                let mut gm = Game::new(&r.song.name, r.map.clone(), r.diff, t, &set, &mut audio, &mut input, m);
+                                let mut gm = Game::new(&r.song.label(), r.map.clone(), r.diff, t, &set, &mut audio, &mut input, m);
                                 gm.start_replay(&rep, &set, &mut audio, &mut input);
                                 Screen::Potg(Box::new(gm), res)
                             }
@@ -253,7 +258,7 @@ async fn run() {
                         if let (Some(rep), Some((_, t))) = (r.stats.potg.clone(), loader.ready.clone()) {
                             let mut m = run.mods;
                             m.survival = false;
-                            let mut gm = Game::new(&run.song.name, run.map.clone(), run.diff, t, &set, &mut audio, &mut input, m);
+                            let mut gm = Game::new(&run.song.label(), run.map.clone(), run.diff, t, &set, &mut audio, &mut input, m);
                             gm.start_replay(&rep, &set, &mut audio, &mut input);
                             show_mouse(false);
                             if let Screen::Results(res) = std::mem::replace(&mut screen, Screen::Loading) {

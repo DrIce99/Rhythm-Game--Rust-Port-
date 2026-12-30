@@ -25,12 +25,25 @@ Da riga di comando: `cargo run --release -- --analyze audio/*.mp3`
 | Hard, Insane, Expert | D, F, J, K |
 
 Menu: frecce per scegliere brano e difficoltà, INVIO per giocare,
-1, 2, 3, 4, S, A per le mod (vedi sotto), F5 per rigenerare il livello.
+1, 2, 3, 4, S, A per le mod (vedi sotto), F5 per rigenerare il livello,
+CTRL+F per cercare, TAB per cambiare ordine.
 In partita: ESC pausa, INVIO salta l'intro lunga.
 
 Prima di tutto: **Impostazioni → Calibrazione guidata dell'offset**.
 Dopo ogni partita, la schermata dei risultati ti dice se anticipi o ritardi
 e può correggere l'offset con un clic.
+
+## Ricerca, ordine e nomi dei brani
+
+- **Ricerca**: clic sulla casella o CTRL+F. Trova le parole in qualsiasi ordine tra titolo, autore
+  e nome del file, senza badare a maiuscole e accenti. INVIO conferma, ESC cancella.
+- **Ordine**: titolo, autore, BPM, durata, stelle (della difficoltà scelta) o più recenti; la freccia
+  accanto inverte il verso. La scelta resta salvata. Chi non ha il dato finisce in fondo.
+- **Autore e titolo**: se il file si chiama `Autore - Titolo` valgono quelli; altrimenti si leggono
+  dai dettagli salvati nel file audio. Un genere davanti (`[House] - ...`) o il numero di traccia
+  (`03 - ...`) vengono ignorati.
+
+Livelli e punteggi restano legati al nome del file: se lo rinomini, il brano riparte da zero.
 
 ## Mod
 
@@ -144,6 +157,7 @@ src/main.rs      avvio e schermate
 src/analysis.rs  analisi musicale
 src/chart.rs     generatore dei livelli e stelle
 src/mods.rs      mod (corsie fuse, vita, moltiplicatori)
+src/names.rs     autore e titolo dei brani
 src/online.rs    catalogo online, download e pubblicazione
 src/game.rs      partita, giudizio, effetti
 src/ui.rs        menu, risultati, impostazioni, calibrazione

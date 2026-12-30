@@ -7,7 +7,7 @@ use crate::game::{diff_color, thousands, Judge, Stats, C_BLUE, C_GOLD, C_MAGENTA
 use crate::gfx::*;
 use crate::input::{key_index, Input, KEYS};
 use crate::mods::{self, Mods};
-use crate::store::{Library, MapState, Scores, Settings, Song};
+use crate::store::{arrange, Library, MapState, Scores, Settings, Song, SortBy};
 use macroquad::prelude::*;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -94,7 +94,14 @@ pub enum Go {
 }
 
 pub struct Select {
-    pub sel: usize,
+    /// nome del brano scelto: resta lo stesso se l'elenco cambia ordine
+    sel: String,
+    query: String,
+    /// si sta scrivendo nella casella di ricerca
+    typing: bool,
+    sort_menu: bool,
+    /// riporta l'elenco sul brano scelto
+    reveal: bool,
     pub diff: usize,
     pub mods: Mods,
     stars: Option<(String, u8, Vec<(f32, usize)>)>,
@@ -111,7 +118,11 @@ pub struct Select {
 impl Select {
     pub fn new() -> Select {
         Select {
-            sel: 0,
+            sel: String::new(),
+            query: String::new(),
+            typing: false,
+            sort_menu: false,
+            reveal: true,
             diff: 1,
             mods: Mods::default(),
             stars: None,
@@ -129,23 +140,90 @@ impl Select {
     pub fn enter(&mut self) {
         self.preview = None;
         self.preview_t = 0.0;
+        self.typing = false;
+        self.sort_menu = false;
         show_mouse(true);
     }
     pub fn say(&mut self, s: String) {
         self.toast = Some((s, 4.0));
     }
 
-    pub fn frame(&mut self, g: &Gfx, lib: &mut Library, scores: &Scores, audio: &mut Audio, loader: &mut Loader) -> (Go, Post) {
+    /// Tastiera della casella di ricerca. `true` se il testo è cambiato.
+    fn type_query(&mut self) -> bool {
+        let old = self.query.clone();
+        // la coda si svuota sempre, o i tasti premuti altrove comparirebbero nella casella
+        while let Some(ch) = get_char_pressed() {
+            if !self.typing {
+                continue;
+            }
+            match ch {
+                '\u{8}' if cfg!(windows) => {
+                    self.query.pop();
+                }
+                '\u{7f}' if cfg!(windows) => self.query.clear(), // CTRL+BACKSPACE
+                _ if !ch.is_control() && self.query.chars().count() < 60 => self.query.push(ch),
+                _ => {}
+            }
+        }
+        if self.typing && !cfg!(windows) && is_key_pressed(KeyCode::Backspace) {
+            self.query.pop();
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            self.query.clear();
+            self.typing = false;
+        }
+        if is_key_pressed(KeyCode::F) && (is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl)) {
+            self.typing = true;
+        }
+        old != self.query
+    }
+
+    pub fn frame(&mut self, g: &Gfx, lib: &mut Library, set: &mut Settings, scores: &Scores, audio: &mut Audio, loader: &mut Loader) -> (Go, Post) {
         let dt = get_frame_time().min(0.1);
         self.time += dt;
-        let c = click(g);
+        let mut c = click(g);
         let mut go = Go::Stay;
+        let cx = g.vw / 2.0;
+        let half = (g.vw / 2.0 - 30.0).min(520.0);
+        let (l, r) = (cx - half, cx + half);
+
+        // ── ricerca e ordine ──
+        let dir_box = Rect::new(r - 48.0, 198.0, 48.0, 48.0);
+        let sort_box = Rect::new(dir_box.x - 238.0, 198.0, 230.0, 48.0);
+        let find_box = Rect::new(l, 198.0, sort_box.x - 10.0 - l, 48.0);
+        let option = |i: usize| Rect::new(sort_box.x, sort_box.y + 54.0 + i as f32 * 48.0, sort_box.w, 48.0);
+        if self.sort_menu && c.down {
+            // il clic serve solo al menu: ciò che sta sotto non lo riceve
+            if let Some(i) = (0..SortBy::ALL.len()).find(|&i| option(i).contains(c.pos)) {
+                set.sort = SortBy::ALL[i];
+                self.reveal = true;
+                audio.sfx(Sfx::Move, 0.8, 0.0);
+            }
+            self.sort_menu = false;
+            c.down = false;
+        }
+        if is_key_pressed(KeyCode::Tab) {
+            let i = SortBy::ALL.iter().position(|s| *s == set.sort).unwrap_or(0);
+            set.sort = SortBy::ALL[(i + 1) % SortBy::ALL.len()];
+            self.reveal = true;
+            audio.sfx(Sfx::Move, 0.8, 0.0);
+        }
+        if c.down {
+            self.typing = find_box.contains(c.pos);
+            if self.typing && !self.query.is_empty() && c.pos.x > find_box.x + find_box.w - 44.0 {
+                self.query.clear();
+                self.reveal = true;
+            }
+        }
+        if self.type_query() {
+            self.reveal = true;
+        }
 
         match lib.update() {
             Some(Ok(name)) => {
-                if let Some(i) = lib.songs.iter().position(|s| s.name == name) {
-                    self.sel = i;
-                }
+                self.sel = name;
+                self.query.clear();
+                self.reveal = true;
                 self.say("Brano aggiunto: sto creando i livelli".into());
             }
             Some(Err(e)) => self.say(e),
@@ -154,45 +232,58 @@ impl Select {
         self.rescan += dt;
         if self.rescan > 2.5 {
             self.rescan = 0.0;
-            let cur = lib.songs.get(self.sel).map(|s| s.name.clone());
             lib.scan();
-            if let Some(i) = cur.and_then(|n| lib.songs.iter().position(|s| s.name == n)) {
-                self.sel = i;
-            }
-        }
-        let n = lib.songs.len();
-        self.sel = self.sel.min(n.saturating_sub(1));
-
-        let old = self.sel;
-        if n > 0 {
-            if is_key_pressed(KeyCode::Down) {
-                self.sel = (self.sel + 1) % n;
-            }
-            if is_key_pressed(KeyCode::Up) {
-                self.sel = (self.sel + n - 1) % n;
-            }
         }
         if is_key_pressed(KeyCode::Right) {
             self.diff = (self.diff + 1).min(4);
+            self.reveal |= set.sort == SortBy::Stars;
             audio.sfx(Sfx::Move, 0.7, 0.2);
         }
         if is_key_pressed(KeyCode::Left) {
             self.diff = self.diff.saturating_sub(1);
+            self.reveal |= set.sort == SortBy::Stars;
             audio.sfx(Sfx::Move, 0.7, -0.2);
         }
+        let order = arrange(&lib.songs, &self.query, set.sort, set.sort_desc, self.diff);
+        let n = order.len();
+        // posizione nell'elenco visibile; se il brano scelto non c'è più si passa al primo
+        let mut pos = order.iter().position(|&i| lib.songs[i].name == self.sel).unwrap_or(0);
+        let mut moved = false;
+        if n > 0 {
+            if is_key_pressed(KeyCode::Down) {
+                pos = (pos + 1) % n;
+                moved = true;
+            }
+            if is_key_pressed(KeyCode::Up) {
+                pos = (pos + n - 1) % n;
+                moved = true;
+            }
+        }
+        if let Some(&i) = order.get(pos) {
+            if self.sel != lib.songs[i].name {
+                self.sel = lib.songs[i].name.clone();
+                self.reveal = true;
+                self.preview_t = 0.0;
+            }
+        }
         for (i, k) in [KeyCode::Key1, KeyCode::Key2, KeyCode::Key3, KeyCode::Key4, KeyCode::S, KeyCode::A].iter().enumerate() {
-            if is_key_pressed(*k) {
+            if !self.typing && is_key_pressed(*k) {
                 self.mods.toggle(i);
                 audio.sfx(Sfx::Move, 0.8, 0.0);
             }
         }
         if is_key_pressed(KeyCode::F5) && n > 0 {
-            lib.regenerate(self.sel);
+            lib.regenerate(order[pos]);
         }
-        let mut start = is_key_pressed(KeyCode::Enter);
+        let mut start = false;
+        if is_key_pressed(KeyCode::Enter) {
+            // il primo INVIO conferma la ricerca, così tornano attivi i tasti delle mod
+            start = !self.typing;
+            self.typing = false;
+        }
 
         // ── anteprima ──
-        let cur = lib.songs.get(self.sel).cloned();
+        let cur = order.get(pos).map(|&i| lib.songs[i].clone());
         let map = cur.as_ref().and_then(|s| if let MapState::Ready(m) = &s.state { Some(m.clone()) } else { None });
         self.preview_t += dt;
         if let Some(s) = &cur {
@@ -220,13 +311,10 @@ impl Select {
         }
 
         backdrop(g, self.time, pulse, mix(C_MAGENTA, diff_color(Diff::ALL[self.diff]), 0.5));
-        let cx = g.vw / 2.0;
-        let half = (g.vw / 2.0 - 30.0).min(520.0);
-        let (l, r) = (cx - half, cx + half);
         g.text_k("RHYTHM BLAST", cx, 96.0, 62.0, 1.0 + 0.025 * pulse, 0.5, WHITE, true);
 
         // ── elenco brani ──
-        let (top, bottom) = (205.0, g.vh - 430.0);
+        let (top, bottom) = (262.0, g.vh - 430.0);
         let rowh = 78.0;
         if c.pos.y > top && c.pos.y < bottom {
             let wheel = mouse_wheel().1;
@@ -250,35 +338,36 @@ impl Select {
                 self.drag = None;
             }
         }
-        if self.sel != old {
+        if moved {
             audio.sfx(Sfx::Move, 0.8, 0.0);
         }
         let view = bottom - top;
-        if self.sel != old {
-            let y = self.sel as f32 * rowh;
+        if std::mem::take(&mut self.reveal) {
+            let y = pos as f32 * rowh;
             self.scroll = self.scroll.clamp(y + rowh * 2.0 - view, (y - rowh).max(0.0));
         }
         self.scroll = self.scroll.clamp(0.0, (n as f32 * rowh - view).max(0.0));
-        for (i, s) in lib.songs.iter().enumerate() {
+        for (i, s) in order.iter().map(|&k| &lib.songs[k]).enumerate() {
             let y = top + i as f32 * rowh - self.scroll;
             if y + rowh < top || y > bottom {
                 continue;
             }
-            let on = i == self.sel;
+            let on = i == pos;
             let rc = Rect::new(l + if on { 0.0 } else { 14.0 }, y + 4.0, half * 2.0 - if on { 0.0 } else { 28.0 }, rowh - 8.0);
-            let over = rc.contains(c.pos) && c.pos.y > top && c.pos.y < bottom;
+            let over = rc.contains(c.pos) && c.pos.y > top && c.pos.y < bottom && !self.sort_menu;
             round_rect(rc, 12.0, if on { al(mix(C_MAGENTA, C_BLUE, 0.25), 0.50 + 0.12 * pulse) } else { al(rgb(120, 110, 190), if over { 0.26 } else { 0.13 }) });
             if over && tapped {
                 if on {
                     start = true;
                 } else {
-                    self.sel = i;
+                    self.sel = s.name.clone();
+                    self.preview_t = 0.0;
                     audio.sfx(Sfx::Move, 0.8, 0.0);
                 }
             }
-            let (artist, title) = split_name(&s.name);
-            g.text(&g.fit(&title, 25.0, rc.w - 190.0), rc.x + 20.0, rc.y + 32.0, 25.0, 0.0, WHITE, false);
-            g.text(&g.fit(&artist, 17.0, rc.w - 190.0), rc.x + 20.0, rc.y + 56.0, 17.0, 0.0, al(WHITE, 0.55), false);
+            g.text(&g.fit(&s.title, 25.0, rc.w - 190.0), rc.x + 20.0, rc.y + 32.0, 25.0, 0.0, WHITE, false);
+            let (artist, a) = if s.artist.is_empty() { ("Autore sconosciuto", 0.3) } else { (s.artist.as_str(), 0.55) };
+            g.text(&g.fit(artist, 17.0, rc.w - 190.0), rc.x + 20.0, rc.y + 56.0, 17.0, 0.0, al(WHITE, a), false);
             let rx = rc.x + rc.w - 18.0;
             match &s.state {
                 MapState::Ready(m) => {
@@ -287,7 +376,12 @@ impl Select {
                         let best = scores.best(&s.name, *d);
                         draw_circle(x, rc.y + 24.0, 7.0, al(diff_color(*d), if best.is_some() { 1.0 } else { 0.22 }));
                     }
-                    g.text(&format!("{:.0} BPM  {}:{:02}", m.bpm, m.duration as u32 / 60, m.duration as u32 % 60), rx, rc.y + 56.0, 16.0, 1.0, al(WHITE, 0.5), false);
+                    // con l'ordine per stelle si vede il valore su cui si ordina
+                    let info = match m.charts.get(self.diff) {
+                        Some(ch) if set.sort == SortBy::Stars => format!("{:.1} stelle", ch.stars),
+                        _ => format!("{:.0} BPM", m.bpm),
+                    };
+                    g.text(&format!("{info}  {}:{:02}", m.duration as u32 / 60, m.duration as u32 % 60), rx, rc.y + 56.0, 16.0, 1.0, al(WHITE, 0.5), false);
                 }
                 MapState::Queued => g.text("in coda", rx, rc.y + 42.0, 17.0, 1.0, al(WHITE, 0.5), false),
                 MapState::Working(p) => {
@@ -313,7 +407,50 @@ impl Select {
         if button(g, &c, Rect::new(l + 2.0 * (bw + 10.0), 134.0, bw, 54.0), "Impostazioni", rgb(70, 110, 230), 22.0) {
             go = Go::Settings;
         }
-        if n == 0 {
+        // ── casella di ricerca e ordine ──
+        round_rect(find_box, 12.0, al(rgb(120, 110, 190), if self.typing { 0.38 } else if find_box.contains(c.pos) { 0.28 } else { 0.16 }));
+        let (ix, iy) = (find_box.x + 24.0, find_box.y + 22.0);
+        draw_circle_lines(ix, iy, 8.0, 2.5, al(WHITE, 0.7));
+        draw_line(ix + 6.0, iy + 6.0, ix + 13.0, iy + 13.0, 3.0, al(WHITE, 0.7));
+        let (tx, ty) = (find_box.x + 48.0, find_box.y + 31.0);
+        if self.query.is_empty() && !self.typing {
+            g.text("Cerca titolo o autore", tx, ty, 20.0, 0.0, al(WHITE, 0.45), false);
+        } else {
+            let count = format!("{n} di {}", lib.songs.len());
+            let room = find_box.w - 48.0 - 54.0 - g.width(&count, 16.0, false);
+            // se il testo è lungo si vede la fine, dove si sta scrivendo
+            let mut shown = self.query.as_str();
+            while g.width(shown, 20.0, false) > room {
+                let mut it = shown.chars();
+                it.next();
+                shown = it.as_str();
+            }
+            g.text(shown, tx, ty, 20.0, 0.0, WHITE, false);
+            if self.typing && self.time.fract() < 0.55 {
+                draw_rectangle(tx + g.width(shown, 20.0, false) + 3.0, find_box.y + 12.0, 2.0, 24.0, WHITE);
+            }
+            let x = find_box.x + find_box.w - 24.0;
+            g.text(&count, x - 20.0, ty - 1.0, 16.0, 1.0, al(WHITE, 0.5), false);
+            if !self.query.is_empty() {
+                let y = find_box.y + 24.0;
+                draw_line(x - 6.0, y - 6.0, x + 6.0, y + 6.0, 2.5, al(WHITE, 0.8));
+                draw_line(x - 6.0, y + 6.0, x + 6.0, y - 6.0, 2.5, al(WHITE, 0.8));
+            }
+        }
+        if button(g, &c, sort_box, &format!("Ordina: {}", set.sort.name()), rgb(100, 90, 200), 20.0) {
+            self.sort_menu = true;
+        }
+        if button(g, &c, dir_box, "", rgb(100, 90, 200), 20.0) {
+            set.sort_desc = !set.sort_desc;
+            self.reveal = true;
+            audio.sfx(Sfx::Move, 0.8, 0.0);
+        }
+        let (ax, ay, k) = (dir_box.x + 24.0, dir_box.y + 24.0, if set.sort_desc { 1.0 } else { -1.0 });
+        draw_triangle(vec2(ax - 9.0, ay - 5.0 * k), vec2(ax + 9.0, ay - 5.0 * k), vec2(ax, ay + 8.0 * k), WHITE);
+        if n == 0 && !lib.songs.is_empty() {
+            g.text(&g.fit(&format!("Nessun brano per \"{}\"", self.query.trim()), 26.0, half * 2.0), cx, 420.0, 26.0, 0.5, al(WHITE, 0.7), false);
+            g.text("ESC cancella la ricerca", cx, 456.0, 20.0, 0.5, al(WHITE, 0.5), false);
+        } else if n == 0 {
             g.text("Nessun brano: aggiungine uno, oppure", cx, 420.0, 26.0, 0.5, al(WHITE, 0.7), false);
             g.text("copia i file nella cartella audio", cx, 456.0, 26.0, 0.5, al(WHITE, 0.7), false);
         }
@@ -343,6 +480,7 @@ impl Select {
                         start = true;
                     } else {
                         self.diff = i;
+                        self.reveal |= set.sort == SortBy::Stars;
                         audio.sfx(Sfx::Move, 0.8, (i as f32 - 2.0) * 0.2);
                     }
                 }
@@ -403,7 +541,7 @@ impl Select {
             };
             g.text(&info.0, r, py + 310.0, 20.0, 1.0, info.1, false);
             if button(g, &c, Rect::new(l, py + 280.0, 150.0, 48.0), "Rigenera", rgb(120, 110, 190), 19.0) {
-                lib.regenerate(self.sel);
+                lib.regenerate(order[pos]);
             }
             if start {
                 audio.sfx(Sfx::Ok, 1.0, 0.0);
@@ -418,24 +556,28 @@ impl Select {
             };
             g.text(&msg, cx, py + 90.0, 22.0, 0.5, al(WHITE, 0.75), false);
         }
-        g.text("Frecce: brano e difficoltà   INVIO: gioca   1-4, S, A: mod   F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
+        if self.sort_menu {
+            let last = option(SortBy::ALL.len() - 1);
+            round_rect(Rect::new(sort_box.x - 4.0, sort_box.y + 50.0, sort_box.w + 8.0, last.y + last.h - sort_box.y - 46.0), 14.0, rgb(34, 26, 70));
+            for (i, s) in SortBy::ALL.iter().enumerate() {
+                let rc = option(i);
+                if *s == set.sort || rc.contains(c.pos) {
+                    round_rect(rc, 11.0, al(rgb(130, 115, 230), if *s == set.sort { 0.75 } else { 0.35 }));
+                }
+                g.text(s.name(), rc.x + rc.w / 2.0, rc.y + 31.0, 20.0, 0.5, WHITE, false);
+            }
+        }
+        g.text("Frecce: brano e difficoltà   INVIO: gioca   CTRL+F: cerca   TAB: ordina   1-4, S, A: mod   F5: rigenera", cx, g.vh - 22.0, 16.0, 0.5, al(WHITE, 0.4), false);
         if let Some((s, t)) = &mut self.toast {
             *t -= dt;
             let w = g.width(s, 21.0, false) + 50.0;
-            round_rect(Rect::new(cx - w / 2.0, 212.0, w, 46.0), 12.0, al(rgb(30, 22, 60), t.min(1.0) * 0.96));
-            g.text(s, cx, 242.0, 21.0, 0.5, al(WHITE, t.min(1.0)), false);
+            round_rect(Rect::new(cx - w / 2.0, 270.0, w, 46.0), 12.0, al(rgb(30, 22, 60), t.min(1.0) * 0.96));
+            g.text(s, cx, 300.0, 21.0, 0.5, al(WHITE, t.min(1.0)), false);
             if *t <= 0.0 {
                 self.toast = None;
             }
         }
         (go, Post { bloom: 0.45 + 0.1 * pulse, vignette: 0.4, ..Default::default() })
-    }
-}
-
-pub fn split_name(n: &str) -> (String, String) {
-    match n.split_once(" - ") {
-        Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
-        None => (String::new(), n.to_string()),
     }
 }
 
@@ -460,7 +602,8 @@ pub enum ResultGo {
 
 pub struct Results {
     pub stats: Stats,
-    pub song: String,
+    pub artist: String,
+    pub title: String,
     pub diff: Diff,
     pub place: Option<usize>,
     pub windows: (f64, f64, f64),
@@ -470,8 +613,8 @@ pub struct Results {
 }
 
 impl Results {
-    pub fn new(stats: Stats, song: String, diff: Diff, place: Option<usize>) -> Results {
-        Results { stats, song, diff, place, windows: diff.windows(), time: 0.0, applied: false, boomed: false }
+    pub fn new(stats: Stats, song: &Song, diff: Diff, place: Option<usize>) -> Results {
+        Results { stats, artist: song.artist.clone(), title: song.title.clone(), diff, place, windows: diff.windows(), time: 0.0, applied: false, boomed: false }
     }
 
     pub fn frame(&mut self, g: &Gfx, set: &mut Settings, audio: &Audio) -> (ResultGo, Post, bool) {
@@ -484,9 +627,8 @@ impl Results {
         let mut dirty = false;
         backdrop(g, self.time, 0.25 + 0.15 * (self.time * 2.0).sin(), rc);
         let cx = g.vw / 2.0;
-        let (a, t) = split_name(&self.song);
-        g.text(&g.fit(&t, 32.0, g.vw - 60.0), cx, 70.0, 32.0, 0.5, WHITE, false);
-        g.text(&g.fit(&a, 20.0, g.vw - 60.0), cx, 100.0, 20.0, 0.5, al(WHITE, 0.55), false);
+        g.text(&g.fit(&self.title, 32.0, g.vw - 60.0), cx, 70.0, 32.0, 0.5, WHITE, false);
+        g.text(&g.fit(&self.artist, 20.0, g.vw - 60.0), cx, 100.0, 20.0, 0.5, al(WHITE, 0.55), false);
         let dl = if s.mods.any() { format!("{}   {}", self.diff.name(), s.mods.short()) } else { self.diff.name().to_string() };
         g.text(&dl, cx, 134.0, 24.0, 0.5, diff_color(self.diff), false);
 

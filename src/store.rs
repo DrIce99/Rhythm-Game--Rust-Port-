@@ -3,11 +3,14 @@
 use crate::analysis;
 use crate::chart::{self, Diff, SongMap};
 use crate::decode;
+use crate::names;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Cartella del gioco: quella con Cargo.toml (cargo run) o quella dell'eseguibile.
 pub fn base_dir() -> PathBuf {
@@ -19,6 +22,32 @@ pub fn base_dir() -> PathBuf {
         }
     }
     dir
+}
+
+/// Ordine dell'elenco dei brani.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SortBy {
+    Title,
+    Artist,
+    Bpm,
+    Duration,
+    Stars,
+    Recent,
+}
+
+impl SortBy {
+    pub const ALL: [SortBy; 6] = [SortBy::Title, SortBy::Artist, SortBy::Bpm, SortBy::Duration, SortBy::Stars, SortBy::Recent];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SortBy::Title => "Titolo",
+            SortBy::Artist => "Autore",
+            SortBy::Bpm => "BPM",
+            SortBy::Duration => "Durata",
+            SortBy::Stars => "Stelle",
+            SortBy::Recent => "Più recenti",
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -47,6 +76,8 @@ pub struct Settings {
     pub keys2d: Vec<String>,
     /// indirizzo del catalogo dei brani online
     pub catalog_url: String,
+    pub sort: SortBy,
+    pub sort_desc: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +101,8 @@ impl Default for Settings {
             keys1d: s(&["F", "J"]),
             keys2d: s(&["D", "F", "J", "K"]),
             catalog_url: crate::online::DEFAULT_CATALOG.into(),
+            sort: SortBy::Title,
+            sort_desc: false,
         }
     }
 }
@@ -177,9 +210,79 @@ pub enum MapState {
 
 #[derive(Clone)]
 pub struct Song {
+    /// nome del file senza estensione: identifica livello e punteggi, non si mostra
     pub name: String,
+    /// vuoto se sconosciuto
+    pub artist: String,
+    pub title: String,
     pub audio: PathBuf,
     pub state: MapState,
+    added: SystemTime,
+    key_artist: String,
+    key_title: String,
+    key_search: String,
+}
+
+impl Song {
+    fn new(name: String, audio: PathBuf, state: MapState) -> Song {
+        let (artist, title) = names::resolve(&name, &decode::tags(&audio));
+        let added = std::fs::metadata(&audio).and_then(|m| m.created().or_else(|_| m.modified())).unwrap_or(SystemTime::UNIX_EPOCH);
+        Song {
+            key_artist: names::sort_key(&artist),
+            key_title: names::sort_key(&title),
+            key_search: names::fold(&format!("{artist} {title} {name}")),
+            name,
+            artist,
+            title,
+            audio,
+            state,
+            added,
+        }
+    }
+
+    /// "Autore - Titolo", o solo il titolo se l'autore è sconosciuto.
+    pub fn label(&self) -> String {
+        if self.artist.is_empty() { self.title.clone() } else { format!("{} - {}", self.artist, self.title) }
+    }
+
+    fn map(&self) -> Option<&SongMap> {
+        if let MapState::Ready(m) = &self.state { Some(m) } else { None }
+    }
+}
+
+/// Indici dei brani che contengono tutte le parole cercate, nell'ordine scelto.
+/// Chi non ha il dato su cui si ordina finisce in fondo in entrambi i versi.
+pub fn arrange(songs: &[Song], query: &str, sort: SortBy, desc: bool, diff: usize) -> Vec<usize> {
+    let q = names::fold(query);
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let mut v: Vec<usize> = (0..songs.len()).filter(|&i| words.iter().all(|w| songs[i].key_search.contains(w))).collect();
+    let num = |s: &Song| -> Option<f64> {
+        let m = s.map()?;
+        Some(match sort {
+            // arrotondati come si leggono nell'elenco: a pari valore visibile decide il titolo
+            SortBy::Bpm => m.bpm.round(),
+            SortBy::Duration => m.duration.floor(),
+            _ => (m.charts.get(diff)?.stars as f64 * 10.0).round(),
+        })
+    };
+    v.sort_by(|&a, &b| {
+        let (a, b) = (&songs[a], &songs[b]);
+        let (missing, o) = match sort {
+            SortBy::Title => (Ordering::Equal, a.key_title.cmp(&b.key_title)),
+            SortBy::Artist => (a.artist.is_empty().cmp(&b.artist.is_empty()), a.key_artist.cmp(&b.key_artist)),
+            SortBy::Recent => (Ordering::Equal, b.added.cmp(&a.added)),
+            _ => {
+                let (x, y) = (num(a), num(b));
+                (x.is_none().cmp(&y.is_none()), x.unwrap_or(0.0).total_cmp(&y.unwrap_or(0.0)))
+            }
+        };
+        missing
+            .then(if desc { o.reverse() } else { o })
+            .then_with(|| a.key_title.cmp(&b.key_title))
+            .then_with(|| a.key_artist.cmp(&b.key_artist))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    v
 }
 
 enum Msg {
@@ -259,10 +362,9 @@ impl Library {
                     MapState::Queued
                 }
             };
-            self.songs.push(Song { name, audio: p, state });
+            self.songs.push(Song::new(name, p, state));
         }
         self.songs.retain(|s| seen.contains(&s.name));
-        self.songs.sort_by_key(|s| s.name.to_lowercase());
     }
 
     fn map_path(&self, name: &str) -> PathBuf {
@@ -331,5 +433,28 @@ impl Library {
     #[cfg(target_os = "linux")]
     pub fn import_dialog(&self) {
         self.tx_import.send(Err("Copia i brani nella cartella audio: compaiono da soli".into())).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn titles(q: &str, sort: SortBy, desc: bool) -> Vec<String> {
+        let names = ["Zedd - Clarity", "Geoxor - Nana", "Ping! 2", "[House] - Air Crew - Élan", "Geoxor - Low"];
+        let songs: Vec<Song> = names.iter().map(|n| Song::new(n.to_string(), PathBuf::new(), MapState::Queued)).collect();
+        arrange(&songs, q, sort, desc, 1).into_iter().map(|i| songs[i].title.clone()).collect()
+    }
+
+    #[test]
+    fn ordine_e_ricerca() {
+        assert_eq!(titles("", SortBy::Title, false), ["Clarity", "Élan", "Low", "Nana", "Ping! 2"]);
+        assert_eq!(titles("", SortBy::Title, true), ["Ping! 2", "Nana", "Low", "Élan", "Clarity"]);
+        // chi non ha autore resta in fondo in entrambi i versi
+        assert_eq!(titles("", SortBy::Artist, false), ["Élan", "Low", "Nana", "Clarity", "Ping! 2"]);
+        assert_eq!(titles("", SortBy::Artist, true), ["Clarity", "Low", "Nana", "Élan", "Ping! 2"]);
+        assert_eq!(titles("GEO  na", SortBy::Title, false), ["Nana"]);
+        assert_eq!(titles("elan", SortBy::Title, false), ["Élan"]);
+        assert!(titles("xyz", SortBy::Title, false).is_empty());
     }
 }
