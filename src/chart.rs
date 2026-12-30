@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-pub const MAP_VERSION: u32 = 4;
+pub const MAP_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Diff {
@@ -65,14 +65,21 @@ impl Diff {
 }
 
 struct Rules {
-    /// note al secondo: zone calme, zone piene
+    /// tetto di note al secondo: zone calme, zone piene. Da Hard in su è solo un limite
+    /// di sicurezza: quante note ci sono lo decide il brano, con `floor`
     nps: (f32, f32),
+    /// distanza minima fra due note qualsiasi (corsie diverse)
     min_gap: f64,
+    /// distanza comoda sulla stessa corsia
     jack: f64,
+    /// massimo di note in un terzo di secondo
+    burst: usize,
     /// pesi di kick, snare, hat, lead
     w: [f32; 4],
-    /// soglia minima di importanza
+    /// un colpo più debole di così non diventa una nota
     floor: f32,
+    /// quanto conta la griglia (battiti favoriti, frasi regolari) rispetto alla forza del colpo
+    grid: f32,
     /// quota massima di accordi e distanza minima attorno a un accordo
     chords: f32,
     chord_gap: f64,
@@ -89,8 +96,10 @@ fn rules(d: Diff) -> Rules {
             nps: (0.9, 1.7),
             min_gap: 0.37,
             jack: 0.0,
+            burst: 1,
             w: [1.0, 1.0, 0.0, 1.15],
-            floor: 0.55,
+            floor: 0.60,
+            grid: 1.0,
             chords: 0.0,
             chord_gap: 9.0,
             sub_pen: [0.45, 0.0, -9.0, -0.5, -0.6],
@@ -98,11 +107,13 @@ fn rules(d: Diff) -> Rules {
             hold_overlap: false,
         },
         Diff::Normal => Rules {
-            nps: (1.5, 2.8),
-            min_gap: 0.19,
+            nps: (1.7, 3.0),
+            min_gap: 0.17,
             jack: 0.30,
+            burst: 2,
             w: [1.0, 1.0, 0.15, 1.22],
-            floor: 0.48,
+            floor: 0.60,
+            grid: 0.8,
             chords: 0.05,
             chord_gap: 0.38,
             sub_pen: [0.30, 0.10, -0.55, -0.15, -0.35],
@@ -110,11 +121,13 @@ fn rules(d: Diff) -> Rules {
             hold_overlap: false,
         },
         Diff::Hard => Rules {
-            nps: (2.3, 4.4),
-            min_gap: 0.125,
+            nps: (4.5, 6.5),
+            min_gap: 0.070,
             jack: 0.24,
+            burst: 4,
             w: [1.0, 1.0, 0.35, 1.22],
-            floor: 0.42,
+            floor: 0.90,
+            grid: 0.35,
             chords: 0.12,
             chord_gap: 0.19,
             sub_pen: [0.2, 0.10, -0.12, 0.0, -0.12],
@@ -122,11 +135,13 @@ fn rules(d: Diff) -> Rules {
             hold_overlap: true,
         },
         Diff::Insane => Rules {
-            nps: (3.3, 6.4),
-            min_gap: 0.092,
+            nps: (7.0, 9.5),
+            min_gap: 0.045,
             jack: 0.195,
+            burst: 5,
             w: [1.0, 1.0, 0.5, 1.2],
-            floor: 0.36,
+            floor: 0.84,
+            grid: 0.15,
             chords: 0.20,
             chord_gap: 0.125,
             sub_pen: [0.12, 0.06, 0.0, 0.0, -0.04],
@@ -134,11 +149,13 @@ fn rules(d: Diff) -> Rules {
             hold_overlap: true,
         },
         Diff::Expert => Rules {
-            nps: (4.4, 9.0),
-            min_gap: 0.066,
+            nps: (11.0, 15.0),
+            min_gap: 0.030,
             jack: 0.165,
+            burst: 7,
             w: [1.0, 1.0, 0.65, 1.18],
-            floor: 0.28,
+            floor: 0.72,
+            grid: 0.0,
             chords: 0.28,
             chord_gap: 0.095,
             sub_pen: [0.08, 0.04, 0.0, 0.0, 0.0],
@@ -247,6 +264,33 @@ struct Pick {
     /// secondo strato più forte, per gli accordi
     second: Option<(Layer, f32)>,
     impact: bool,
+    /// fa parte di una rullata
+    roll: bool,
+}
+
+/// Rullate: almeno quattro colpi di fila, vicini e a distanza regolare.
+/// La regolarità distingue una raffica suonata dal gracchiare di un basso distorto.
+fn find_rolls(ev: &[Event]) -> Vec<bool> {
+    let mut out = vec![false; ev.len()];
+    let gap = |i: usize| ev[i + 1].time - ev[i].time;
+    let fast = |i: usize| (0.038..0.085).contains(&gap(i)) && ev[i].hit > 0.5 && ev[i + 1].hit > 0.5;
+    let mut a = 0;
+    while a + 1 < ev.len() {
+        if !fast(a) {
+            a += 1;
+            continue;
+        }
+        let mut b = a + 1; // ultimo colpo della catena
+        while b + 1 < ev.len() && fast(b) && (gap(b) - gap(a)).abs() < 0.005 {
+            b += 1;
+        }
+        let mean = ev[a..=b].iter().map(|e| e.hit).sum::<f32>() / (b - a + 1) as f32;
+        if b - a >= 3 && mean > 0.8 {
+            out[a..=b].fill(true);
+        }
+        a = b;
+    }
+    out
 }
 
 fn role_of(e: &Event, w: &[f32; 4], focus: f32) -> (f32, Layer, Option<(Layer, f32)>) {
@@ -327,10 +371,12 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
     };
 
     // ── 2. importanza di ogni evento ──
+    let rolls = find_rolls(&a.events);
     let mut picks: Vec<Pick> = a
         .events
         .iter()
-        .map(|e| {
+        .zip(&rolls)
+        .map(|(e, &roll)| {
             let bar = bar_of(e.beat);
             let fr = free(bar);
             let (mut s, mut role, mut second) = role_of(e, &r.w, focus(bar) + 0.25 * fr);
@@ -340,14 +386,16 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
                 role = Layer::Lead;
                 second = None;
             }
-            let pen = r.sub_pen[e.sub as usize];
+            // conta soprattutto quanto è netto il colpo; lo strumento serve a dare carattere
+            s = 0.30 * s + 0.85 * e.hit.min(1.3);
+            let pen = r.sub_pen[e.sub as usize] * r.grid;
             // in una frase libera la griglia conta poco: niente premio al battito, niente multa al fuori tempo
-            s += if e.sub == 4 { pen * (1.0 - fr) + 0.15 * fr } else if e.sub == 0 { pen * (1.0 - 0.7 * fr) } else { pen };
+            s += if e.sub == 4 { pen * (1.0 - fr) + 0.15 * r.grid * fr } else if e.sub == 0 { pen * (1.0 - 0.7 * fr) } else { pen };
             let on_one = e.sub == 0 && (e.beat.round() as i64 - a.downbeat as i64).rem_euclid(4) == 0;
             if on_one {
-                s += 0.12 * (1.0 - fr);
+                s += 0.12 * r.grid * (1.0 - fr);
             }
-            Pick { e: e.clone(), sal: s, role, second, impact: false }
+            Pick { e: e.clone(), sal: s, role, second, impact: false, roll }
         })
         .collect();
 
@@ -369,7 +417,8 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
             }
         }
         if n > 0.0 {
-            p.sal = 0.82 * p.sal + 0.18 * s / n;
+            let k = 0.18 * r.grid;
+            p.sal = (1.0 - k) * p.sal + k * s / n;
         }
     }
 
@@ -386,7 +435,7 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
     for &t in &impacts {
         if !a.events.iter().any(|e| (e.time - t).abs() < 0.07) {
             let b = a.beats.partition_point(|x| *x < t - 0.01);
-            made.push(Event { time: t, beat: b as f64, sub: 0, kick: 1.2, snare: 0.0, hat: 0.0, lead: 0.5, pitch: -1.0, sustain: 0.0 });
+            made.push(Event { time: t, beat: b as f64, sub: 0, hit: 1.2, kick: 1.2, snare: 0.0, hat: 0.0, lead: 0.5, pitch: -1.0, sustain: 0.0 });
         }
     }
     for &t in &impacts {
@@ -395,7 +444,7 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
             Some(p) => p.clone(),
             None => {
                 let e = made.iter().find(|e| (e.time - t).abs() < 1e-6).unwrap();
-                Pick { e: e.clone(), sal: 3.0, role: Layer::Kick, second: None, impact: true }
+                Pick { e: e.clone(), sal: 3.0, role: Layer::Kick, second: None, impact: true, roll: false }
             }
         };
         p.impact = true;
@@ -498,34 +547,37 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
         let budget = ((r.nps.0 + (r.nps.1 - r.nps.0) * en) * dur as f32).round() as usize;
         let mut order = idx.clone();
         order.sort_by(|&x, &y| picks[y].sal.total_cmp(&picks[x].sal));
-        let mut left = budget.max(1);
+        let left = budget.max(1);
         let tpl = tmpl.get(&bar).and_then(|t| sel_slots.get(t).map(|v| (*t, v.clone())));
-        let mut cand: Vec<Pick> = order.iter().map(|&i| picks[i].clone()).collect();
+        // sotto la soglia si passa solo dove non c'è altro: voci e synth dall'attacco morbido
+        let alone = |p: &Pick| -> bool {
+            let k = picks.partition_point(|q| q.e.time < p.e.time - 0.40);
+            picks[k..].iter().take_while(|q| q.e.time < p.e.time + 0.40).all(|q| q.e.hit < r.floor)
+        };
+        let ok = |p: &Pick| p.e.hit >= r.floor || (p.roll && p.e.hit >= 0.7 * r.floor) || (p.e.hit >= 0.32 && alone(p));
+        let mut cand: Vec<Pick> = order.iter().map(|&i| picks[i].clone()).filter(|p| ok(p)).collect();
         if let Some((tb, v)) = &tpl {
-            // ripetizione: le stesse note della prima volta, né più né meno. Se qui manca
-            // l'evento corrispondente, la nota si ricostruisce da quella originale.
+            // ripetizione: prima le note della prima volta, purché anche qui il suono ci sia
+            // davvero; poi i colpi che questa battuta ha in più.
             let mut out = Vec::new();
             for tp in v {
                 let s0 = slot_of(&tp.e);
                 // stessa posizione esatta, e a non più di 12 ms da dove cadeva la prima volta
                 let want_t = time_at(tp.e.beat + 4.0 * (bar - tb) as f64);
-                let found = cand.iter().filter(|p| slot_of(&p.e) == s0 && (p.e.time - want_t).abs() < 0.012).min_by_key(|p| (p.role != tp.role) as i32);
-                out.push(match found {
-                    Some(p) => p.clone(),
-                    None => {
-                        let mut e = tp.e.clone();
-                        e.beat += 4.0 * (bar - tb) as f64;
-                        e.time = time_at(e.beat);
-                        Pick { e, ..tp.clone() }
-                    }
-                });
+                let found = idx.iter().map(|&i| &picks[i]).filter(|p| (slot_of(&p.e) - s0).abs() <= 1 && (p.e.time - want_t).abs() < 0.018 && p.e.hit >= 0.45 * r.floor).min_by_key(|p| (p.role != tp.role) as i32);
+                if let Some(p) = found {
+                    out.push(p.clone());
+                }
             }
+            // appena sopra la soglia non basta: la differenza dev'essere chiara, o la frase
+            // cambierebbe a ogni ripetizione senza motivo
+            cand.retain(|p| (p.roll || p.e.hit >= 1.25 * r.floor) && !out.iter().any(|q: &Pick| q.e.time == p.e.time));
+            out.extend(cand);
             cand = out;
-            left = v.len().max(1);
         }
         let mut got = Vec::new();
         for p in &cand {
-            if left == 0 || (tpl.is_none() && p.sal < r.floor) {
+            if got.len() >= left {
                 break;
             }
             let t = p.e.time;
@@ -535,6 +587,19 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
             if !okl || !okr {
                 continue;
             }
+            // più due colpi sono vicini, più devono essere netti: così le raffiche vere restano
+            // e il fruscio di un basso distorto non diventa una raffica
+            let gap = (if k > 0 { t - taken[k - 1] } else { 9.0 }).min(taken.get(k).map(|x| x - t).unwrap_or(9.0));
+            let need = if p.roll { 0.0 } else if gap < 0.050 { 1.05 } else if gap < 0.075 { 0.95 } else { 0.0 };
+            if p.e.hit < need {
+                continue;
+            }
+            // raffiche: mai più di `burst` note in un terzo di secondo
+            let near = &taken[taken.partition_point(|x| *x <= t - 0.333)..taken.partition_point(|x| *x < t + 0.333)];
+            let crowded = near.iter().filter(|x| **x <= t).chain(std::iter::once(&t)).any(|&s| near.iter().filter(|x| **x >= s && **x < s + 0.333).count() + 1 > r.burst + if p.roll { 2 } else { 0 });
+            if crowded {
+                continue;
+            }
             // un respiro prima di ogni impatto: il vuoto rende il botto più grosso
             if impacts.iter().any(|&x| t < x && x - t < breath) {
                 continue;
@@ -542,7 +607,6 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
             taken.insert(k, t);
             chosen.push(p.clone());
             got.push(p.clone());
-            left -= 1;
         }
         sel_slots.insert(bar, got);
     }
@@ -579,6 +643,7 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
     let mut last_lead: Option<(f64, f32, i32)> = None;
     let mut zig = 1i32;
     let mut last_lane = 0i32;
+    let mut last_t = -9.0f64;
     let mut notes: Vec<Note> = Vec::new();
     // tasti usati in ogni battuta: (posizione, tasto, secondo tasto dell'accordo)
     let mut lane_rec: HashMap<i64, Vec<(i64, i32, Option<i32>)>> = HashMap::new();
@@ -648,15 +713,20 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
         let choose = |want: i32, avoid: Option<i32>, last_in: &[f64], busy: &[f64]| -> Option<i32> {
             let mut best: Option<(f32, i32)> = None;
             for l in 0..k {
-                if Some(l) == avoid || busy[l as usize] > t - 0.10 {
+                let dt = t - last_in[l as usize];
+                // colpi vicinissimi vanno sempre su corsie diverse
+                if Some(l) == avoid || busy[l as usize] > t - 0.10 || dt < r.jack * 0.6 {
                     continue;
                 }
-                let dt = t - last_in[l as usize];
                 let mut c = (l - want).abs() as f32;
                 if dt < r.jack {
                     c += 6.0 * (1.0 - (dt / r.jack) as f32) + 2.5;
                 } else if dt < r.jack * 1.8 {
                     c += 0.4;
+                }
+                // raffica: meglio alternare le mani
+                if k == 4 && t - last_t < 0.10 && (l < 2) == (last_lane < 2) {
+                    c += 0.6;
                 }
                 // stessa mano con l'altra nota tenuta: meglio la mano libera
                 if k == 4 {
@@ -749,6 +819,7 @@ fn build_chart(a: &Analysis, d: Diff) -> Chart {
             last_lead = Some((t, p.e.pitch, lane));
         }
         last_lane = lane;
+        last_t = t;
     }
     if std::env::var("RB_REP").is_ok() {
         let (mut nt, mut sel_ok, mut lane_ok) = (0, 0, 0);
@@ -814,6 +885,44 @@ pub fn star_rating(notes: &[Note], keys: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Una rullata vera (colpi ogni 55 ms) deve diventare note su corsie diverse,
+    /// e dove non suona niente non ci devono essere note.
+    #[test]
+    fn follows_real_hits() {
+        let sr = 44100u32;
+        let mut frames = vec![[0.0f32; 2]; sr as usize * 40];
+        let mut hits: Vec<f64> = Vec::new();
+        for beat in 0..76 {
+            let t = 0.4 + beat as f64 * 0.5;
+            // una battuta su due finisce con una rullata; un battito su otto resta vuoto
+            if beat % 8 == 7 {
+                hits.extend((0..8).map(|i| t + i as f64 * 0.055));
+            } else if beat % 8 != 5 {
+                hits.push(t);
+            }
+        }
+        for t in &hits {
+            let s = (t * sr as f64) as usize;
+            for i in 0..2500 {
+                let x = i as f32 / sr as f32;
+                let v = (-x * 90.0).exp() * ((x * 200.0 * 6.283).sin() * 0.4 + (x * 1300.0 * 6.283).sin() * 0.2 + (x * 4700.0 * 6.283).sin() * 0.2);
+                frames[s + i][0] += v;
+                frames[s + i][1] += v;
+            }
+        }
+        let m = build(&crate::analysis::analyze(&crate::decode::Track { sr, frames }, &|_| {}));
+        let c = &m.charts[4];
+        for n in c.notes.iter().filter(|n| !n.impact) {
+            assert!(hits.iter().any(|t| (t - n.t).abs() < 0.012), "nota senza suono a {}", n.t);
+        }
+        let got = hits.iter().filter(|t| c.notes.iter().any(|n| (*t - n.t).abs() < 0.012)).count();
+        assert!(got * 100 >= hits.len() * 90, "{got} colpi presi su {}", hits.len());
+        for l in 0..4u8 {
+            let v: Vec<f64> = c.notes.iter().filter(|n| n.lane == l).map(|n| n.t).collect();
+            assert!(v.windows(2).all(|w| w[1] - w[0] > 0.09), "corsia {l} troppo fitta");
+        }
+    }
 
     /// In nessuna mappa una nota tenuta copre un'altra nota della stessa corsia.
     #[test]

@@ -87,7 +87,7 @@ fn analyze_cli(files: &[String]) {
             Ok(t) => {
                 let an = analysis::analyze(&t, &|_| {});
                 if let Ok(d) = std::env::var("RB_DUMP") {
-                    let v: Vec<[f64; 7]> = an.events.iter().map(|e| [e.time, e.kick as f64, e.snare as f64, e.hat as f64, e.lead as f64, e.pitch as f64, e.sub as f64]).collect();
+                    let v: Vec<[f64; 8]> = an.events.iter().map(|e| [e.time, e.kick as f64, e.snare as f64, e.hat as f64, e.lead as f64, e.pitch as f64, e.sub as f64, e.hit as f64]).collect();
                     std::fs::write(format!("{d}/{name}.json"), serde_json::to_string(&v).unwrap_or_default()).ok();
                 }
                 if std::env::var("RB_BRK").is_ok() {

@@ -60,7 +60,8 @@ Survival e Auto vanno con tutte, le quattro mod "finger" si escludono tra loro.
 | Survival (S) | Barra della vita: gli errori la svuotano, i colpi a tempo la ricaricano. A zero il brano rallenta fino a fermarsi ed è game over | x1.10 |
 | Auto (A) | Il livello si gioca da solo | non salvati |
 
-Con le mod a una o due corsie la distanza minima tra due note della stessa corsia non conta:
+Con le mod a una o due corsie la distanza comoda tra due note della stessa corsia non conta
+(sotto i 66 ms, o 45 ms con le mod x2, due note diventano una):
 ciò che prima era su due dita diventa una ripetizione veloce. Accordi e note doppie diventano
 una nota sola; le note tenute si accorciano se coprirebbero la nota successiva.
 Le stelle nel menu si aggiornano con la mod scelta. Tutti i tasti si cambiano in Impostazioni.
@@ -118,15 +119,17 @@ quindi il giudizio non dipende dai fotogrammi al secondo.
 - quattro strati separati: cassa, rullante, hi-hat e **melodia/growl**.
   La melodia si riconosce anche dalle note nuove che compaiono e restano,
   così entrano anche voci e synth dall'attacco morbido
+- **colpi**: ogni attacco reale si cerca a passi di 2 ms in cinque bande separate, così anche due colpi
+  a 40 ms restano due note (su corsie diverse). Ogni colpo ha una forza: conta quanto è netto, non dove
+  cade nella battuta. Le rullate si riconoscono dalla distanza regolare tra i colpi
 - le note seguono il suono reale, non la griglia: si agganciano al battito solo se ci stanno già
-  entro 12 ms. Voci, parlato e synth volutamente fuori tempo restano dove sono, e nelle frasi
-  "libere" la mappa segue chi canta invece della metrica (una separazione armonico/percussiva
-  trova le sillabe anche sotto la batteria)
+  entro 8 ms. Voci, parlato e synth volutamente fuori tempo restano dove sono (una separazione
+  armonico/percussiva trova le sillabe anche sotto la batteria)
 - le frasi che si ripetono hanno la stessa sequenza di tasti: ogni battuta ha un'impronta
   (ritmo di cassa, rullante, hi-hat e melodia, più le note della melodia anche trasposta) e,
-  se ripete una battuta precedente, ne copia note, tasti e accordi. Se nella ripetizione manca
-  un evento, la nota si ricostruisce dall'originale; una nota tenuta che bloccherebbe il pattern
-  viene accorciata
+  se ripete una battuta precedente, ne riprende note, tasti e accordi. Una nota si riprende solo
+  se anche qui il suono c'è davvero, e i colpi nuovi e chiari si aggiungono; una nota tenuta che
+  bloccherebbe il pattern viene accorciata
 - pause nei drop, anche brevi (da un terzo di battito): la modalità drop si spegne e riparte da
   sola, annunciata da una sola linea sottile sulla pista. Niente muro di note: quello resta solo
   all'inizio di ogni drop. La velocità delle note non cambia durante la pausa
@@ -134,8 +137,9 @@ quindi il giudizio non dipende dai fotogrammi al secondo.
   forti dentro il drop
 
 **Livelli** (`src/chart.rs`):
-- ogni difficoltà sceglie battuta per battuta gli eventi più importanti, con un budget di note
-  che cresce nei drop
+- ogni difficoltà ha una soglia: tutti i colpi abbastanza netti diventano note, quindi la densità la
+  decide il brano. Easy e Normal hanno anche un budget e restano più vicine al battito; da Hard in su
+  c'è solo un tetto per le raffiche. Più due colpi sono vicini, più devono essere netti
 - la mappa segue lo strumento che domina la frase (batteria o melodia)
 - le frasi che si ripetono nella musica si ripetono anche nelle note
 - sulla melodia le note salgono a destra e scendono a sinistra seguendo l'altezza

@@ -161,7 +161,7 @@ pub fn lane_labels(b: &[(String, usize)], keys: usize) -> Vec<String> {
 }
 
 /// Livello giocato con meno tasti: le corsie si fondono.
-/// La distanza minima tra due note della stessa corsia non vale più:
+/// La distanza comoda tra due note della stessa corsia non vale più:
 /// ciò che prima era su due dita diventa un "jack" su un dito solo.
 pub fn apply(c: &Chart, m: Mods) -> Chart {
     let k = c.keys;
@@ -221,6 +221,17 @@ pub fn apply(c: &Chart, m: Mods) -> Chart {
         }
         i = j;
     }
+    // colpi vicinissimi, nati per corsie diverse: su una sola diventano una nota
+    let min = if m.dual { 0.045 } else { 0.066 };
+    let mut prev = vec![(f64::MIN, false); target];
+    out.retain(|n| {
+        let p = &mut prev[n.lane as usize];
+        let keep = n.t - p.0 >= min || n.impact && !p.1;
+        if keep {
+            *p = (n.t, n.impact);
+        }
+        keep
+    });
     // una nota tenuta non può coprire la nota successiva sulla stessa corsia
     for l in 0..target as u8 {
         let idx: Vec<usize> = (0..out.len()).filter(|&i| out[i].lane == l).collect();

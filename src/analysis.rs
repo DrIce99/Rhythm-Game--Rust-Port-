@@ -5,7 +5,8 @@
 //!  2. quattro "strati" con la forza degli attacchi: kick, snare, hat, lead (melodia e growl)
 //!  3. tempo costante a tratti, con fase precisa al millisecondo
 //!  4. battute, sezioni e drop
-//!  5. lista di eventi musicali agganciati alla griglia, pronti per il generatore di livelli
+//!  5. colpi: ogni attacco reale, a 2 ms, con quanto è netto
+//!  6. lista di eventi musicali (colpi + strumento + posizione), pronti per il generatore di livelli
 
 use crate::decode::Track;
 use realfft::RealFftPlanner;
@@ -17,6 +18,8 @@ const SEMIS: usize = 60; // da 110 Hz a 3520 Hz
 /// Ritardo sistematico della curva di attacco rispetto al transiente reale
 /// (misurato con click sintetici, vedi test `timing_bias`).
 const ONSET_BIAS: f64 = -0.0005;
+/// Curva dei colpi: 2 ms, per distinguere anche attacchi vicinissimi.
+const HIT_FPS: f64 = 500.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Layer {
@@ -33,6 +36,8 @@ pub struct Event {
     pub beat: f64,
     /// 0 = battito, 1 = ottavo, 2 = sedicesimo, 3 = terzina, 4 = fuori griglia
     pub sub: u8,
+    /// quanto è netto il colpo, qualunque strumento sia (circa 0..1.3)
+    pub hit: f32,
     pub kick: f32,
     pub snare: f32,
     pub hat: f32,
@@ -104,9 +109,13 @@ fn percentile(v: &[f32], p: f64) -> f32 {
 /// Normalizza rispetto al livello locale (±10 s), così un'intro tranquilla
 /// e un drop hanno entrambi eventi "forti", ma il silenzio resta silenzio.
 fn normalize_local(v: &mut [f32]) {
+    normalize_with(v, FPS, 10);
+}
+
+fn normalize_with(v: &mut [f32], fps: f64, secs: usize) {
     let g = percentile(v, 0.985).max(1e-6);
-    let step = FPS as usize;
-    let half = 10 * step;
+    let step = fps as usize;
+    let half = secs * step;
     let n = v.len();
     let anchors: Vec<f32> = (0..=n / step)
         .map(|i| {
@@ -1119,6 +1128,109 @@ fn find_breaks(f: &Features, beats: &[f64], drops: &[Drop]) -> Vec<(f64, f64)> {
     out
 }
 
+// ───────────────────────── colpi ─────────────────────────
+
+/// Curva dei colpi: quanto sale, istante per istante, l'energia nelle varie bande.
+/// Finestre molto corte, così due attacchi a 30-40 ms restano due picchi distinti.
+fn hit_curve(tr: &Track) -> Vec<f32> {
+    let sr = tr.sr as f64;
+    let mono: Vec<f32> = tr.frames.iter().map(|f| (f[0] + f[1]) * 0.5).collect();
+    let n = (tr.duration() * HIT_FPS) as usize;
+    // livello del brano: la compressione logaritmica deve lavorare uguale su file forti e piano
+    let mut rms: Vec<f32> = mono.chunks(4096).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt()).collect();
+    rms.sort_by(|a, b| a.total_cmp(b));
+    let level = rms.get(rms.len() * 95 / 100).copied().unwrap_or(0.0);
+    let gain = 300.0 * (0.3 / level.max(1e-4)).clamp(0.5, 10.0);
+    let mut planner = RealFftPlanner::<f32>::new();
+    // (finestra, distanza di confronto in fotogrammi, bande in Hz)
+    let passes: [(usize, usize, &[(f64, f64)]); 2] = [
+        (1024, 6, &[(35.0, 140.0)]),
+        (512, 4, &[(170.0, 600.0), (600.0, 2200.0), (2200.0, 6500.0), (6500.0, 15000.0)]),
+    ];
+    let mut bands: Vec<Vec<f32>> = Vec::new();
+    for (size, lag, hz) in passes {
+        let fft = planner.plan_fft_forward(size);
+        let win: Vec<f32> = (0..size).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / size as f32).cos()).collect();
+        let nb = size / 2 + 1;
+        let bin = |f: f64| ((f * size as f64 / sr).round() as usize).clamp(1, nb - 2);
+        let edges: Vec<(usize, usize)> = hz.iter().map(|&(a, b)| (bin(a), bin(b))).collect();
+        let mut flux = vec![vec![0.0f32; n]; hz.len()];
+        let mut hist = vec![vec![0.0f32; nb]; lag + 1];
+        let (mut buf, mut out) = (fft.make_input_vec(), fft.make_output_vec());
+        let scale = 4.0 / size as f32;
+        for f in 0..n {
+            let c = (f as f64 / HIT_FPS * sr) as isize - (size / 2) as isize;
+            for i in 0..size {
+                let j = c + i as isize;
+                buf[i] = if j >= 0 && (j as usize) < mono.len() { mono[j as usize] * win[i] } else { 0.0 };
+            }
+            fft.process(&mut buf, &mut out).ok();
+            let (cur, old) = (f % (lag + 1), (f + 1) % (lag + 1));
+            for k in 0..nb {
+                hist[cur][k] = (1.0 + gain * out[k].norm() * scale).ln();
+            }
+            if f > lag {
+                let p = &hist[old];
+                for (b, &(lo, hi)) in edges.iter().enumerate() {
+                    // confronto col massimo dei bin vicini: vibrati e glissati non contano
+                    let s: f32 = (lo..=hi).map(|k| (hist[cur][k] - p[k - 1].max(p[k]).max(p[k + 1])).max(0.0)).sum();
+                    flux[b][f] = s / (hi - lo + 1) as f32;
+                }
+            }
+        }
+        bands.extend(flux);
+    }
+    for b in bands.iter_mut() {
+        normalize_with(b, HIT_FPS, 6);
+    }
+    // un colpo che riempie più bande pesa di più di un ticchettio in una sola
+    let raw: Vec<f32> = (0..n)
+        .map(|i| {
+            let mut v = [bands[0][i], bands[1][i], bands[2][i], bands[3][i], bands[4][i]];
+            v.sort_by(|a, b| b.total_cmp(a));
+            0.55 * v[0] + 0.35 * v[1] + 0.2 * v[2]
+        })
+        .collect();
+    (0..n).map(|i| 0.25 * raw[i.saturating_sub(1)] + 0.5 * raw[i] + 0.25 * raw[(i + 1).min(n - 1)]).collect()
+}
+
+/// Picchi della curva dei colpi: (tempo, forza).
+fn find_hits(c: &[f32]) -> Vec<(f64, f32)> {
+    let base = moving_avg(c, 30);
+    let mut out: Vec<(usize, f64, f32)> = Vec::new();
+    for i in 8..c.len().saturating_sub(8) {
+        let v = c[i];
+        if v < 0.13 || v < base[i] * 1.3 + 0.03 || c[i - 7..i].iter().any(|&x| x >= v) || c[i + 1..i + 8].iter().any(|&x| x > v) {
+            continue;
+        }
+        if let Some(l) = out.last_mut() {
+            let (j, w) = (l.0, l.2);
+            let dip = c[j..i].iter().cloned().fold(f32::MAX, f32::min);
+            // l'ondeggiare di un suono appena partito non è un colpo nuovo
+            if i - j < 40 && (v < 0.30 * w || dip > 0.60 * v.min(w)) {
+                if v <= w {
+                    continue;
+                }
+                // due gradini della stessa salita: conta quello più netto
+                out.pop();
+            } else if i - j < 25 && (v < 0.55 * w || dip > 0.42 * v.min(w)) {
+                // entro 50 ms servono due attacchi ben separati; altrimenti è un colpo solo,
+                // che comincia dal primo (il "tic" di una cassa e poi il corpo)
+                if w >= 0.5 * v {
+                    l.2 = v.max(w);
+                    continue;
+                }
+                out.pop();
+            }
+        }
+        let (y0, y2) = (c[i - 1], c[i + 1]);
+        let den = y0 - 2.0 * v + y2;
+        let off = if den.abs() > 1e-6 { (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5) } else { 0.0 };
+        out.push((i, (i as f64 + off as f64) / HIT_FPS, v));
+    }
+    out.into_iter().map(|x| (x.1, x.2)).collect()
+}
+
 // ───────────────────────── eventi ─────────────────────────
 
 /// Posizione nel battito → (posizione agganciata, tipo, distanza in secondi)
@@ -1135,28 +1247,10 @@ fn snap(frac: f64, period: f64, triplet: bool) -> (f64, u8, f64) {
     best
 }
 
-fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
+fn find_events(f: &Features, hits: &[f32], beats: &[f64], duration: f64) -> Vec<Event> {
     let n = f.n;
-    let cover: Vec<f32> = (0..n)
-        .map(|i| f.kick[i].max(f.snare[i]).max(0.75 * f.hat[i]).max(f.lead[i]) + 0.15 * f.onset[i])
-        .collect();
-    let base = moving_avg(&cover, 30);
-    let mut peaks: Vec<(f64, f32)> = Vec::new();
-    for i in 4..n.saturating_sub(4) {
-        let v = cover[i];
-        if v < 0.18 || v < base[i] * 1.18 {
-            continue;
-        }
-        let (a, b) = (i.saturating_sub(7), (i + 8).min(n));
-        if cover[a..i].iter().any(|&x| x >= v) || cover[i + 1..b].iter().any(|&x| x > v) {
-            continue;
-        }
-        // vertice della parabola per una precisione sotto i 5 ms
-        let (y0, y1, y2) = (cover[i - 1], v, cover[i + 1]);
-        let den = y0 - 2.0 * y1 + y2;
-        let off = if den.abs() > 1e-6 { (0.5 * (y0 - y2) / den).clamp(-0.5, 0.5) } else { 0.0 };
-        peaks.push(((i as f64 + off as f64) / FPS + ONSET_BIAS, v));
-    }
+    // prima passata: i colpi veri e propri
+    let mut peaks = find_hits(hits);
 
     // Seconda passata sulla melodia: voci e synth dall'attacco morbido non fanno
     // "scattare" il flusso, ma si vedono come altezze nuove che compaiono e restano.
@@ -1259,7 +1353,7 @@ fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
         // La nota segue SEMPRE il suono: si aggancia alla griglia solo se ci sta già
         // (entro il rumore della misura). La griglia serve a classificare, non a spostare:
         // swing, voci in anticipo e parlato restano dove sono davvero.
-        let (time, beat, sub) = if dist <= 0.012 {
+        let (time, beat, sub) = if dist <= 0.008 {
             (beats[b] + (whole + pos) * p, b as f64 + whole + pos, kind)
         } else if dist <= if v < 0.0 { 0.040 } else { 0.034 } {
             (t, b as f64 + whole + fr, kind)
@@ -1291,6 +1385,8 @@ fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
             time,
             beat,
             sub,
+            // un attacco morbido vale poco come colpo: entra dove non c'è di meglio
+            hit: if v > 0.0 { v } else { -0.5 * v },
             kick: m(&f.kick),
             snare: m(&f.snare),
             hat: m(&f.hat),
@@ -1299,13 +1395,15 @@ fn find_events(f: &Features, beats: &[f64], duration: f64) -> Vec<Event> {
             sustain: (j - i1) as f64 / FPS,
         };
         if let Some(l) = ev.last_mut() {
-            if e.time - l.time < 0.045 {
+            if e.time - l.time < 0.022 {
                 // doppione (o quasi): si fondono le forze
-                let keep_new = l.sub == 4 && e.sub != 4;
+                let keep_new = e.hit > l.hit;
+                let hit = l.hit.max(e.hit);
                 let (k, s, h, d) = (l.kick.max(e.kick), l.snare.max(e.snare), l.hat.max(e.hat), l.lead.max(e.lead));
                 if keep_new {
                     *l = e;
                 }
+                l.hit = hit;
                 l.kick = k;
                 l.snare = s;
                 l.hat = h;
@@ -1331,7 +1429,8 @@ pub fn analyze(tr: &Track, progress: &dyn Fn(f32)) -> Analysis {
     let downbeat = find_downbeat(&f, &bf, &beats);
     let (drops, impacts, energy) = find_drops(&bf, &beats, downbeat, duration);
     let breaks = find_breaks(&f, &beats, &drops);
-    let events = find_events(&f, &beats, duration);
+    let hits = hit_curve(tr);
+    let events = find_events(&f, &hits, &beats, duration);
     progress(1.0);
     Analysis { duration, segments, beats, downbeat, drops, impacts, energy, events, breaks }
 }
