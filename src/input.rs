@@ -32,6 +32,8 @@ pub fn key_index(name: &str) -> Option<usize> {
 #[derive(Clone, Copy, Debug)]
 pub struct KeyEvent {
     pub lane: usize,
+    /// posizione del tasto nell'elenco passato a `begin`: dice quale dito ha suonato
+    pub bind: usize,
     pub down: bool,
     pub at: Instant,
 }
@@ -76,11 +78,11 @@ impl Input {
                 let d = macroquad::input::is_key_down(code);
                 // una pressione più breve di un fotogramma non va persa
                 if macroquad::input::is_key_pressed(code) && !d && !self.state[i] {
-                    self.tx.send(KeyEvent { lane: *lane, down: true, at: now }).ok();
-                    self.tx.send(KeyEvent { lane: *lane, down: false, at: now }).ok();
+                    self.tx.send(KeyEvent { lane: *lane, bind: i, down: true, at: now }).ok();
+                    self.tx.send(KeyEvent { lane: *lane, bind: i, down: false, at: now }).ok();
                 } else if d != self.state[i] {
                     self.state[i] = d;
-                    self.tx.send(KeyEvent { lane: *lane, down: d, at: now }).ok();
+                    self.tx.send(KeyEvent { lane: *lane, bind: i, down: d, at: now }).ok();
                 }
             }
         }
@@ -121,13 +123,13 @@ fn start_thread(tx: Sender<KeyEvent>, active: Arc<AtomicBool>, binds: Arc<Mutex<
                     // pressione più breve di un millisecondo: Windows la segnala col bit basso
                     if focused && !d && !state[i] && r & 1 != 0 {
                         let now = Instant::now();
-                        tx.send(KeyEvent { lane: *lane, down: true, at: now }).ok();
-                        tx.send(KeyEvent { lane: *lane, down: false, at: now }).ok();
+                        tx.send(KeyEvent { lane: *lane, bind: i, down: true, at: now }).ok();
+                        tx.send(KeyEvent { lane: *lane, bind: i, down: false, at: now }).ok();
                         continue;
                     }
                     if d != state[i] {
                         state[i] = d;
-                        if tx.send(KeyEvent { lane: *lane, down: d, at: Instant::now() }).is_err() {
+                        if tx.send(KeyEvent { lane: *lane, bind: i, down: d, at: Instant::now() }).is_err() {
                             return;
                         }
                     }

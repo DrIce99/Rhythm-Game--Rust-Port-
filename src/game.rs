@@ -6,6 +6,7 @@ use crate::decode::Track;
 use crate::gfx::*;
 use crate::input::{key_index, Input};
 use crate::mods::{self, Mods};
+use crate::stats::{Fingers, Tracker};
 use crate::store::Settings;
 use macroquad::prelude::*;
 use macroquad::rand::gen_range;
@@ -49,7 +50,7 @@ impl Judge {
             Judge::Miss => rgb(255, 70, 70),
         }
     }
-    fn weight(self) -> f64 {
+    pub fn weight(self) -> f64 {
         match self {
             Judge::Perfect => 1.0,
             Judge::Good => 0.67,
@@ -106,6 +107,9 @@ pub struct Stats {
     pub mods: Mods,
     pub failed: bool,
     pub potg: Option<Replay>,
+    /// secondi di brano giocati
+    pub played: f32,
+    pub fingers: Fingers,
 }
 
 impl Stats {
@@ -113,14 +117,18 @@ impl Stats {
         if self.failed {
             return "F";
         }
-        match self.acc {
-            a if a >= 99.95 => "SS",
-            a if a >= 95.0 => "S",
-            a if a >= 90.0 => "A",
-            a if a >= 80.0 => "B",
-            a if a >= 70.0 => "C",
-            _ => "D",
-        }
+        rank_of(self.acc)
+    }
+}
+
+pub fn rank_of(acc: f32) -> &'static str {
+    match acc {
+        a if a >= 99.95 => "SS",
+        a if a >= 95.0 => "S",
+        a if a >= 90.0 => "A",
+        a if a >= 80.0 => "B",
+        a if a >= 70.0 => "C",
+        _ => "D",
     }
 }
 
@@ -211,6 +219,8 @@ pub struct Game {
     // stato
     pub paused: bool,
     rec: Vec<(f64, u8, bool)>,
+    /// chi ha suonato cosa: finisce nelle statistiche
+    log: Tracker,
     /// tempo, peso, tipo (0-3 giudizio, 4 muro, 5 traguardo combo), combo, flusso
     jlog: Vec<(f64, f32, u8, u32, f32)>,
     replay: Option<(Replay, usize)>,
@@ -313,6 +323,8 @@ impl Game {
             last_beat: -1,
             paused: false,
             rec: Vec::with_capacity(4096),
+            // con le mod x2 non si può sapere quale delle due dita ha mancato una nota
+            log: Tracker::new(&chart, !auto && !mods.dual),
             jlog: Vec::with_capacity(4096),
             replay: None,
             pause_sel: 0,
@@ -337,6 +349,7 @@ impl Game {
         let k = self.chart.keys;
         let names = mods::bindings(set, k, self.mods);
         self.labels = mods::lane_labels(&names, k);
+        self.log.bind(&names, k);
         let b: Vec<(usize, usize)> = names.iter().filter_map(|(n, l)| key_index(n).map(|i| (i, *l))).collect();
         input.begin(&b);
         for d in self.down.iter_mut() {
@@ -349,6 +362,7 @@ impl Game {
     pub fn start_replay(&mut self, r: &Replay, set: &Settings, audio: &mut Audio, input: &mut Input) {
         let i = r.keys.partition_point(|k| k.0 < r.t0 - 0.05);
         self.replay = Some((r.clone(), i));
+        self.log.on = false;
         self.seek(r.t0, set, audio, input);
         self.combo = r.combo0;
         self.flow = r.flow0;
@@ -492,6 +506,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
     fn miss(&mut self, i: usize, set: &Settings, audio: &Audio) {
         let n = self.chart.notes[i];
         self.st[i] = St::Missed;
+        self.log.miss(i);
         let had = self.combo;
         self.register(Judge::Miss);
         if n.len > 0.0 {
@@ -546,6 +561,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             self.holding[lane] = Some(i);
         }
         self.register(j);
+        self.log.hit(i, j, diff);
         self.offsets.push(diff as f32);
         self.marks.push((diff as f32, 1.0, j.color()));
         if self.marks.len() > 22 {
@@ -611,6 +627,10 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         let Some(&i) = self.lanes[lane].get(self.next[lane]) else { return };
         let d0 = t - self.chart.notes[i].t;
         if d0 < -self.win.2 || d0 > self.win.2 {
+            // battere il tempo nelle pause non è un errore: conta solo se una nota è vicina
+            if d0.abs() < 1.0 {
+                self.log.empty(lane);
+            }
             return;
         }
         let mut pick = i;
@@ -634,6 +654,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
         let n = self.chart.notes[i];
         let end = n.t + n.len;
         self.holding[lane] = None;
+        self.log.hold(lane, t >= end - self.win.2);
         if t >= end - self.win.2 {
             self.st[i] = St::Done;
             self.register(Judge::Perfect);
@@ -741,6 +762,8 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             potg: if self.replay.is_some() { None } else { self.potg() },
             mods: self.mods,
             failed: self.failed.is_some(),
+            played: (self.t - self.chart.notes.first().map(|n| n.t).unwrap_or(0.0)).max(0.0) as f32,
+            fingers: self.log.by.clone(),
         }
     }
 
@@ -782,20 +805,20 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
 
         // ── tasti ──
         let polled = input.poll();
-        let evs: Vec<(usize, bool, f64)> = match &mut self.replay {
+        let evs: Vec<(usize, bool, f64, usize)> = match &mut self.replay {
             // replay: gli stessi tasti, agli stessi istanti del brano
             Some((r, i)) => {
                 let mut v = Vec::new();
                 while *i < r.keys.len() && r.keys[*i].0 <= t {
                     let k = r.keys[*i];
-                    v.push((k.1 as usize, k.2, k.0));
+                    v.push((k.1 as usize, k.2, k.0, 0));
                     *i += 1;
                 }
                 v
             }
-            None => polled.iter().map(|e| (e.lane, e.down, self.clock.at(e.at) - set.offset)).collect(),
+            None => polled.iter().map(|e| (e.lane, e.down, self.clock.at(e.at) - set.offset, e.bind)).collect(),
         };
-        for (lane, down, te) in evs {
+        for (lane, down, te, bind) in evs {
             if lane >= self.down.len() || !alive {
                 continue;
             }
@@ -804,6 +827,7 @@ let raw = self.base / self.elements * 750_000.0 + self.combo_pts / self.combo_ma
             }
             if down {
                 self.down[lane] += 1;
+                self.log.touch(lane, bind);
                 if !self.auto {
                     self.press(lane, te, cx, set, audio);
                 }

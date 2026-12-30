@@ -1,6 +1,7 @@
 /target
 /audio
 /scores.json
+/stats.json*
 /settings.json
 *.exe
 /online/release

@@ -11,6 +11,7 @@ mod input;
 mod mods;
 mod names;
 mod online;
+mod stats;
 mod store;
 mod ui;
 
@@ -37,6 +38,7 @@ enum Screen {
     Results(Box<Results>),
     Settings(SettingsUi),
     Online(online::OnlineUi),
+    Stats(stats::StatsUi),
     Calibrate(Box<Calibration>),
 }
 
@@ -123,6 +125,7 @@ async fn run() {
     let mut set = Settings::load(&base);
     set.save(&base);
     let mut scores = Scores::load(&base);
+    let mut history = stats::History::load(&base, &scores);
     let mut lib = Library::new(&base);
     let mut audio = audio::Audio::new();
     audio.volumes(set.music, set.sfx);
@@ -139,6 +142,11 @@ async fn run() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut demo = None;
+    // prova automatica: `--stats immagine.png` apre le statistiche, le fotografa ed esce
+    let mut shot = (args.len() >= 2 && args[0] == "--stats").then(|| (args[1].clone(), 20));
+    if shot.is_some() {
+        screen = Screen::Stats(stats::StatsUi::new(&history, &scores, &set));
+    }
     if args.len() >= 6 && args[0].starts_with("--demo") {
         let diff = Diff::ALL.iter().copied().find(|d| d.name() == args[2]).unwrap_or(Diff::Hard);
         if let Some(s) = lib.songs.iter().find(|s| s.name.contains(&args[1])) {
@@ -175,6 +183,7 @@ async fn run() {
                     Go::Stay => {}
                     Go::Settings => next = Some(Screen::Settings(SettingsUi::default())),
                     Go::Online => next = Some(Screen::Online(online::OnlineUi::new(&base, &set))),
+                    Go::Stats => next = Some(Screen::Stats(stats::StatsUi::new(&history, &scores, &set))),
                     Go::Play { song, map, diff, mods } => {
                         cur = Some(Run { song, map, diff, mods });
                         next = Some(Screen::Loading);
@@ -211,6 +220,10 @@ async fn run() {
                     Outcome::Restart => next = Some(Screen::Loading),
                     Outcome::Finished(s) => {
                         let r = cur.as_ref().unwrap();
+                        // una partita senza un solo colpo è una partita abbandonata
+                        if !s.auto && !s.offsets.is_empty() {
+                            history.add(&base, stats::Rec::new(&r.song.name, r.diff, &s, set.offset));
+                        }
                         let place = (s.mods.ranked() && !s.failed).then(|| {
                             let sc = Score { score: s.score, acc: s.acc, max_combo: s.max_combo, rank: s.rank().into(), mods: s.mods.short() };
                             scores.add(&base, &r.song.name, r.diff, sc)
@@ -282,6 +295,14 @@ async fn run() {
                 }
                 post
             }
+            Screen::Stats(s) => {
+                let (back, post) = s.frame(&g, &history, &scores, &set);
+                if back {
+                    select.enter();
+                    next = Some(Screen::Select);
+                }
+                post
+            }
             Screen::Settings(s) => {
                 let (go, post) = s.frame(&g, &mut set, &audio);
                 match go {
@@ -311,6 +332,13 @@ async fn run() {
             }
         };
         g.end(&post);
+        if let Some((file, n)) = &mut shot {
+            *n -= 1;
+            if *n == 0 {
+                get_screen_data().export_png(file);
+                std::process::exit(0);
+            }
+        }
 
         if let (Some(d), Screen::Play(p)) = (&mut demo, &mut screen) {
             if !d.begun {

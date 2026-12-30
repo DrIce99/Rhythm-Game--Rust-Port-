@@ -77,6 +77,24 @@ precisione, combo, drop presi in pieno e traguardi di combo; se subito dopo part
 il replay comincia dal build-up. INVIO, SPAZIO o un clic lo saltano, e nei risultati
 "Rivedi il Play of the Game" (P) lo fa ripartire. In Auto non c'è.
 
+## Statistiche
+
+Dalla schermata dei brani, **Statistiche** mostra l'andamento generale (partite, precisione, combo,
+tempo di gioco, voti dei record) e la resa di ogni dito, filtrabili per difficoltà (frecce) e periodo.
+
+- **Dita**: per ciascuno precisione, giudizi, anticipo o ritardo, regolarità, ripetizioni veloci
+  (meno di 0,30 s sullo stesso tasto), accordi, prima e seconda metà del brano, note tenute e
+  pressioni a vuoto. Clic su un dito per i dettagli.
+- **Quale dito**: si deduce dalla posizione dei tasti. Per ogni mano il tasto più interno è l'indice,
+  poi medio, anulare e mignolo; SPAZIO è il pollice.
+- **Consigli**: guardano le ultime 20 partite e servono circa 300 note per dito. Se cambi l'offset,
+  anticipi e ritardi già registrati vengono ricalcolati.
+
+Contano le partite finite e i game over; non contano Auto, i replay e le partite abbandonate.
+Le mod x2 entrano solo nei numeri generali: con due dita sullo stesso pulsante non si può sapere
+quale ha mancato una nota. I dati stanno in `stats.json`, che al primo avvio parte dai punteggi già
+salvati. Regole e soglie dei consigli sono in `src/stats.rs`.
+
 ## Brani online
 
 Dalla schermata dei brani, **Brani online** apre il catalogo: per ogni brano mostra licenza,
@@ -162,6 +180,7 @@ src/analysis.rs  analisi musicale
 src/chart.rs     generatore dei livelli e stelle
 src/mods.rs      mod (corsie fuse, vita, moltiplicatori)
 src/names.rs     autore e titolo dei brani
+src/stats.rs     storico, statistiche per dito, consigli
 src/online.rs    catalogo online, download e pubblicazione
 src/game.rs      partita, giudizio, effetti
 src/ui.rs        menu, risultati, impostazioni, calibrazione

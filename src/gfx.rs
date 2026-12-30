@@ -290,6 +290,21 @@ impl Gfx {
         draw_text_ex(s, x - w * align, y, TextParams { font: Some(f), font_size: px as u16, font_scale: fs, color: c, ..Default::default() });
     }
 
+    /// Va a capo tra le parole per stare in `max`.
+    pub fn wrap(&self, s: &str, size: f32, max: f32) -> Vec<String> {
+        let mut out = vec![String::new()];
+        for w in s.split_whitespace() {
+            let cur = out.last_mut().unwrap();
+            let t = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
+            if cur.is_empty() || self.width(&t, size, false) <= max {
+                *cur = t;
+            } else {
+                out.push(w.to_string());
+            }
+        }
+        out
+    }
+
     /// Accorcia con "…" il testo che non ci sta.
     pub fn fit(&self, s: &str, size: f32, max: f32) -> String {
         if self.width(s, size, false) <= max {

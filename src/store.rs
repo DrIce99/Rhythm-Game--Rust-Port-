@@ -187,6 +187,13 @@ impl Scores {
     pub fn best(&self, song: &str, d: Diff) -> Option<&Score> {
         self.0.get(&Self::key(song, d)).and_then(|v| v.first())
     }
+    /// Brano, difficoltà e punteggi dal migliore al peggiore.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, Diff, &[Score])> {
+        self.0.iter().filter_map(|(k, v)| {
+            let (song, d) = k.strip_suffix(']')?.rsplit_once(" [")?;
+            Some((song, Diff::ALL.into_iter().find(|x| x.name() == d)?, v.as_slice()))
+        })
+    }
     /// Salva e restituisce la posizione in classifica personale (1 = record).
     pub fn add(&mut self, base: &Path, song: &str, d: Diff, s: Score) -> usize {
         let v = self.0.entry(Self::key(song, d)).or_default();
